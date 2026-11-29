@@ -108,9 +108,11 @@ Issue #141 starts the registered executable as one local process under ADR-0016.
 implements [Worker HTTP v1](schemas/openapi/worker-v1.openapi.json) under ADR-0017. Set
 `--worker-listen ADDRESS:PORT` to enable its separate loopback listener and I/O thread. Port `0`
 selects a free port. Each child receives the bound `SITOMETRON_WORKER_ENDPOINT` in its environment;
-a Worker reports `running`, then repeats its terminal outcome until acknowledged. Use the same
-fixed endpoint across restarts if a surviving Worker must be able to reconnect. The listener has
-no credentials, so every local process that can reach it is trusted.
+a Worker reports `running` and repeats the identical terminal report until it is acknowledged,
+it receives a final response (a `4xx` other than `408`), or a cooperative stop ends repetition
+([ADR-0017 Section 9](docs/adr/0017-let-a-worker-report-over-loopback-http-and-repeat-until-acknowledged.md#9-what-a-worker-must-do)).
+Use the same fixed endpoint across restarts if a surviving Worker must be able to reconnect. The
+listener has no credentials, so every local process that can reach it is trusted.
 
 Without `--worker-listen`, there is no Worker listener and the child inherits any existing
 `SITOMETRON_WORKER_ENDPOINT`; unset it for protocol-less operation. A protocol-less child that

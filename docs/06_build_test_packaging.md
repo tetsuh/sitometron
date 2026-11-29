@@ -32,8 +32,10 @@ Issue #141 starts the registered executable as one local process under ADR-0016.
 implements Worker HTTP v1 under ADR-0017. `--worker-listen ADDRESS:PORT` enables its own loopback
 listener. The daemon binds it before building the runner, then starts listening before External REST.
 The runner passes the canonical bound `SITOMETRON_WORKER_ENDPOINT` to each process, overriding any
-inherited value. Workers report `running` and repeat their terminal outcome until acknowledged;
-the two listeners still share one writer. Without the option the daemon adds no endpoint and the
+inherited value. A Worker reports `running` and repeats the identical terminal report until it is
+acknowledged, it receives a final response (a `4xx` other than `408`), or a cooperative stop ends
+repetition ([ADR-0017 Section 9](adr/0017-let-a-worker-report-over-loopback-http-and-repeat-until-acknowledged.md#9-what-a-worker-must-do)).
+The two listeners still share one writer. Without the option the daemon adds no endpoint and the
 process inherits the daemon's environment. A protocol-less child exiting while still `preparing`
 ends the Job `failed`, with exit confirmation and cleanup recorded. A child that exits after
 cancel keeps the latched `cancelled` outcome.
