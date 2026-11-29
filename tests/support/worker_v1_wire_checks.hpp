@@ -215,6 +215,31 @@ void OpenApiContract() {
   Require(doc.at("openapi").get<std::string>().starts_with("3.1."), "expected OpenAPI 3.1");
   const auto& paths = doc.at("paths");
   Require(paths.is_object() && paths.size() == 2, "expected exactly two Worker HTTP v1 paths");
+  constexpr std::pair<std::string_view, std::string_view> error_labels[] = {
+      {"400", "request/malformed_request"},
+      {"400", "request/malformed_json"},
+      {"400", "request/invalid_job_id"},
+      {"404", "request/route_not_found"},
+      {"404", "job/job_not_found"},
+      {"405", "request/method_not_allowed"},
+      {"408", "request/request_timeout"},
+      {"409", "worker/worker_mismatch"},
+      {"409", "worker/process_exited"},
+      {"409", "worker/running_not_reported"},
+      {"409", "worker/report_conflict"},
+      {"409", "job/event_not_allowed_in_state"},
+      {"413", "request/payload_too_large"},
+      {"414", "request/target_too_long"},
+      {"415", "request/unsupported_media_type"},
+      {"422", "request/validation_failed"},
+      {"431", "request/headers_too_large"},
+      {"500", "service/internal"},
+      {"501", "request/not_implemented"},
+      {"503", "worker/launch_not_observed"},
+      {"503", "service/service_failed"},
+      {"503", "service/not_ready"},
+      {"503", "service/busy"}};
+  const std::regex error_label(R"(\b(?:request|job|worker|service)/[a-z][a-z0-9_]*\b)");
   for (const bool terminal : {false, true}) {
     const auto& item = paths.at(terminal ? "/worker/v1/jobs/{job_id}/outcome"
                                          : "/worker/v1/jobs/{job_id}/running");
@@ -265,6 +290,17 @@ void OpenApiContract() {
                   Strings(contents.at("required")) ==
                       std::set<std::string>{"code", "details", "domain", "message"},
               "wrong Worker error envelope schema");
+      const auto description = answer.at("description").get<std::string>();
+      std::set<std::string, std::less<>> documented;
+      for (auto match = std::sregex_iterator(description.begin(), description.end(), error_label);
+           match != std::sregex_iterator{}; ++match)
+        documented.insert(match->str());
+      for (const auto& [expected_status, label] : error_labels) {
+        Require(documented.contains(label) == (expected_status == status),
+                std::string(terminal ? "outcome" : "running") + " response " + status +
+                    " misdocuments " + std::string(label) + " (required under " +
+                    std::string(expected_status) + ")");
+      }
     }
     if (!terminal) {
       Require(!Deref(doc, answers.at("204")).contains("content") && !answers.contains("200") &&
@@ -278,38 +314,13 @@ void OpenApiContract() {
         const auto ack = Deref(doc, value.at("properties").at("acknowledged"));
         Require(value.at("type") == "object" &&
                     Strings(value.at("required")).contains("acknowledged") &&
+                    ack.at("type") == "boolean" &&
                     (ack.value("const", Json()) == acknowledged ||
                      ack.value("enum", Json()) == Json::array({acknowledged})),
                 "ACK response code and boolean schema disagree");
       }
     }
   }
-  const auto text = doc.dump();
-  for (const auto code : {"job_not_found",
-                          "worker_mismatch",
-                          "process_exited",
-                          "launch_not_observed",
-                          "running_not_reported",
-                          "service_failed",
-                          "not_ready",
-                          "busy",
-                          "report_conflict",
-                          "internal",
-                          "invalid_job_id",
-                          "validation_failed",
-                          "request_timeout",
-                          "malformed_request",
-                          "target_too_long",
-                          "headers_too_large",
-                          "not_implemented",
-                          "route_not_found",
-                          "method_not_allowed",
-                          "malformed_json",
-                          "payload_too_large",
-                          "unsupported_media_type",
-                          "event_not_allowed_in_state"})
-    Require(text.find(code) != std::string::npos,
-            "missing OpenAPI error code " + std::string(code));
 }
 
 #endif
