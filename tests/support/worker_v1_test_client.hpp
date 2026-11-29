@@ -78,6 +78,45 @@ struct Reply {
   std::string body;
 };
 
+// Beast checks the wire grammar and framing. Don't store response fields: its usual field
+// container has a smaller per-field limit, and the Worker needs only status and the 200 body.
+class ReplyParser final : public http::basic_parser<false> {
+ public:
+  ReplyParser() {
+    // Beast can disable the body limit, but its header API needs a representable limit.
+    header_limit(std::numeric_limits<std::uint32_t>::max());
+    body_limit(boost::none);
+  }
+  unsigned Status() const { return reply_.status; }
+  Reply Take() { return std::move(reply_); }
+
+ private:
+  using View = boost::beast::string_view;
+  using Error = boost::system::error_code;
+
+  void on_request_impl(http::verb, View, View, int, Error&) override {}
+  void on_response_impl(int code, View, int, Error&) override {
+    reply_.status = static_cast<unsigned>(code);
+  }
+  void on_field_impl(http::field, View, View, Error&) override {}
+  void on_trailer_field_impl(http::field, View, View, Error&) override {}
+  void on_header_impl(Error&) override {}
+  void on_body_init_impl(const boost::optional<std::uint64_t>&, Error&) override {}
+  std::size_t on_body_impl(View body, Error&) override {
+    // Consume bodies on all statuses, but do not reserve memory from Content-Length or
+    // retain bytes that the client will not inspect.
+    if (reply_.status == 200) reply_.body.append(body.data(), body.size());
+    return body.size();
+  }
+  void on_chunk_header_impl(std::uint64_t, View, Error&) override {}
+  std::size_t on_chunk_body_impl(std::uint64_t, View body, Error& error) override {
+    return on_body_impl(body, error);
+  }
+  void on_finish_impl(Error&) override {}
+
+  Reply reply_;
+};
+
 enum class Wait { kFirstHeader, kHeaderAfterInterim, kBody };
 // Fixtures decide synthetic expiry at a read boundary; the watchdog also bounds broken fixtures
 // and never decides their expected ordering.
@@ -106,16 +145,11 @@ inline asio::awaitable<Reply> ExchangeOnce(Tcp::socket& socket, const Endpoint& 
   boost::beast::flat_buffer buffer;
   bool interim = false;
   for (;;) {
-    http::response_parser<http::string_body> parser;
-    // A valid response can carry extensions larger than Beast's defaults. The body
-    // limit can be disabled; the header API needs the largest representable limit.
-    parser.header_limit(std::numeric_limits<std::uint32_t>::max());
-    parser.body_limit(boost::none);
+    ReplyParser parser;
     maybe_expire(interim ? Wait::kHeaderAfterInterim : Wait::kFirstHeader);
     (void)co_await http::async_read_header(socket, buffer, parser, token);
     if (ec) co_return Reply{};
-    const auto code = parser.get().result_int();
-    if (code < 200) {
+    if (parser.Status() < 200) {
       interim = true;
       continue;
     }
@@ -124,7 +158,7 @@ inline asio::awaitable<Reply> ExchangeOnce(Tcp::socket& socket, const Endpoint& 
       (void)co_await http::async_read(socket, buffer, parser, token);
       if (ec) co_return Reply{};
     }
-    co_return Reply{code, std::move(parser.get().body())};
+    co_return parser.Take();
   }
 }
 

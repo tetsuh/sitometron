@@ -149,9 +149,11 @@ void ClientAckExtensions(const ClientStep& ack) {
 
 void ClientResponseSizes() {
   const auto ack = R"({"acknowledged":true})";
-  auto extended_header = ReplyBytes(200, ack);
-  extended_header.insert(extended_header.find("\r\n") + 2,
-                         "X-Extension: " + std::string(8192, 'x') + "\r\n");
+  const auto extended_header = [&](std::size_t size) {
+    auto response = ReplyBytes(200, ack);
+    response.insert(response.find("\r\n") + 2, "X-Extension: " + std::string(size, 'x') + "\r\n");
+    return response;
+  };
   const std::string extension(8U * 1024 * 1024, 'x');
   const auto extended_ack =
       std::string(R"({"acknowledged":true,"extension":")") + extension + "\"}";
@@ -167,7 +169,9 @@ void ClientResponseSizes() {
       failures += "\n  " + std::string(label) + ": " + error.what();
     }
   };
-  check("8192-byte extension header hid 200 ACK", {std::move(extended_header), {}, 200},
+  check("8192-byte extension header hid 200 ACK", {extended_header(8192), {}, 200},
+        worker::Finished::kAcknowledged);
+  check("70 KiB extension header hid 200 ACK", {extended_header(70U * 1024), {}, 200},
         worker::Finished::kAcknowledged);
   check("body over 8 MiB hid 200 ACK", {ReplyBytes(200, extended_ack), {}, 200},
         worker::Finished::kAcknowledged);
