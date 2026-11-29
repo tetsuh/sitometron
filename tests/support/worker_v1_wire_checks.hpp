@@ -207,6 +207,119 @@ Json Deref(const Json& root, Json value) {
   throw std::runtime_error("OpenAPI local reference cycle");
 }
 
+std::set<std::string> ObjectKeys(const Json& object) {
+  Require(object.is_object(), "expected an OpenAPI object");
+  std::set<std::string> keys;
+  for (const auto& field : object.items()) keys.insert(field.key());
+  return keys;
+}
+
+Json JsonContentSchema(const Json& entry) {
+  const auto& content = entry.at("content");
+  Require(ObjectKeys(content) == std::set<std::string>{"application/json"},
+          "Worker content must declare only application/json");
+  return content.at("application/json").at("schema");
+}
+
+Json WorkerPathParameter(const Json& root, const Json& path, const Json& operation) {
+  using ParameterKey = std::pair<std::string, std::string>;
+  std::map<ParameterKey, Json> effective;
+  for (const auto* level : {&path, &operation}) {
+    const auto entries = level->value("parameters", Json::array());
+    Require(entries.is_array(), "Worker parameters must be an array");
+    std::set<ParameterKey> declared;
+    for (const auto& entry : entries) {
+      auto parameter = Deref(root, entry);
+      const ParameterKey key{parameter.at("in").get<std::string>(),
+                             parameter.at("name").get<std::string>()};
+      Require(declared.insert(key).second, "duplicate Worker parameter at one level");
+      effective.insert_or_assign(key, std::move(parameter));
+    }
+  }
+  // An operation override does not hide other parameters inherited from its path item.
+  const auto job = effective.find({"path", "job_id"});
+  Require(effective.size() == 1 && job != effective.end(),
+          "Worker route requires precisely one effective job_id path parameter");
+  Require(job->second.at("required") == true, "Worker path parameter must be required");
+  return job->second.at("schema");
+}
+
+// Test-only evaluator for the validation vocabulary of this document. Fail closed if a new
+// keyword appears, rather than treating negative samples as rejected by an untested constraint.
+// Apply $ref and its siblings, and apply const and enum independently (JSON Schema 2020-12).
+bool WorkerSchemaAccepts(const Json& root, const Json& schema, const Json& instance,
+                         unsigned depth = 0) {
+  Require(depth < 16, "Worker schema local reference cycle or excessive depth");
+  if (schema.is_boolean()) return schema.get<bool>();
+  constexpr std::string_view keywords[]{
+      "$ref",          "type",       "pattern",    "const",
+      "enum",          "required",   "properties", "additionalProperties",
+      "maxProperties", "description"};
+  for (const auto& key : ObjectKeys(schema)) {
+    Require(std::ranges::find(keywords, key) != std::ranges::end(keywords),
+            "unsupported Worker schema keyword: " + key);
+  }
+  if (schema.contains("$ref")) {
+    const auto ref = schema.at("$ref").get<std::string>();
+    Require(ref.starts_with("#/"), "Worker schema reference must be local");
+    if (!WorkerSchemaAccepts(root, root.at(Json::json_pointer(ref.substr(1))), instance, depth + 1))
+      return false;
+  }
+  if (schema.contains("type")) {
+    const auto type = schema.at("type").get<std::string>();
+    Require(type == "object" || type == "string" || type == "boolean",
+            "unsupported Worker schema type: " + type);
+    if ((type == "object" && !instance.is_object()) ||
+        (type == "string" && !instance.is_string()) ||
+        (type == "boolean" && !instance.is_boolean()))
+      return false;
+  }
+  if (schema.contains("const") && instance != schema.at("const")) return false;
+  if (schema.contains("enum")) {
+    const auto& choices = schema.at("enum");
+    Require(choices.is_array() && !choices.empty(), "Worker schema enum must not be empty");
+    if (std::ranges::find(choices, instance) == choices.end()) return false;
+  }
+  if (schema.contains("pattern") && instance.is_string() &&
+      !std::regex_search(instance.get_ref<const std::string&>(),
+                         std::regex(schema.at("pattern").get<std::string>())))
+    return false;
+  if (!instance.is_object()) return true;
+  if (schema.contains("maxProperties") &&
+      instance.size() > schema.at("maxProperties").get<std::size_t>())
+    return false;
+  if (schema.contains("required")) {
+    for (const auto& field : Strings(schema.at("required"))) {
+      if (!instance.contains(field)) return false;
+    }
+  }
+  const auto properties = schema.value("properties", Json::object());
+  for (const auto& field : instance.items()) {
+    const auto property = properties.find(field.key());
+    const auto rule =
+        property != properties.end() ? *property : schema.value("additionalProperties", Json(true));
+    if (!WorkerSchemaAccepts(root, rule, field.value(), depth + 1)) return false;
+  }
+  return true;
+}
+
+struct WorkerSchemaVectors {
+  std::vector<Json> valid;
+  std::vector<Json> invalid;
+};
+
+void CheckWorkerInstances(const Json& root, const Json& schema, const WorkerSchemaVectors& vectors,
+                          std::string_view label) {
+  for (const auto& value : vectors.valid) {
+    Require(WorkerSchemaAccepts(root, schema, value),
+            std::string(label) + " rejects valid schema instance: " + value.dump());
+  }
+  for (const auto& value : vectors.invalid) {
+    Require(!WorkerSchemaAccepts(root, schema, value),
+            std::string(label) + " accepts invalid schema instance: " + value.dump());
+  }
+}
+
 void OpenApiContract() {
   const auto path =
       std::filesystem::path(SITOMETRON_TEST_SOURCE_DIR) / "schemas/openapi/worker-v1.openapi.json";
@@ -239,7 +352,9 @@ void OpenApiContract() {
       {"503", "service/service_failed"},
       {"503", "service/not_ready"},
       {"503", "service/busy"}};
-  const std::regex error_label(R"(\b(?:request|job|worker|service)/[a-z][a-z0-9_]*\b)");
+  const std::regex error_label(R"(\b[a-z][a-z0-9_]*/[a-z][a-z0-9_]*\b)");
+  const Json v7 = "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
+  const Json v4 = "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
   for (const bool terminal : {false, true}) {
     const auto& item = paths.at(terminal ? "/worker/v1/jobs/{job_id}/outcome"
                                          : "/worker/v1/jobs/{job_id}/running");
@@ -247,59 +362,124 @@ void OpenApiContract() {
       Require(!item.contains(forbidden),
               "non-POST method must not be published for a Worker route");
     const auto& operation = item.at("post");
-    const auto params = operation.value("parameters", item.value("parameters", Json::array()));
-    Require(params.size() == 1, "Worker route requires exactly the job_id parameter");
-    const auto param = Deref(doc, params.at(0));
-    Require(
-        param.at("name") == "job_id" && param.at("in") == "path" && param.at("required") == true,
-        "Worker path parameter disagrees with ADR-0017");
-    const auto path_schema = Deref(doc, param.at("schema"));
-    const auto v7 = std::regex(path_schema.at("pattern").get<std::string>());
-    Require(path_schema.at("type") == "string" && std::regex_match(retired::Job(1).value, v7) &&
-                !std::regex_match(retired::Worker(1).value, v7) &&
-                !std::regex_match(std::string("01890F3E-7b00-7abc-8abc-000000000001"), v7),
-            "Worker job_id schema must be canonical lowercase UUIDv7");
+    const auto path_ref = WorkerPathParameter(doc, item, operation);
+    const auto path_schema = Deref(doc, path_ref);
+    Require(path_schema.at("type") == "string" && path_schema.at("pattern") == v7,
+            "Worker job_id pattern must pin canonical lowercase UUIDv7");
+    CheckWorkerInstances(doc, path_ref,
+                         {{retired::Job(1).value},
+                          {retired::Worker(1).value, "01890F3E-7b00-7abc-8abc-000000000001",
+                           "01890f3e-7b00-7abc-7abc-000000000001", 7}},
+                         "job_id");
     const auto request = Deref(doc, operation.at("requestBody"));
     Require(request.at("required") == true, "Worker request must have a body");
-    const auto schema = Deref(doc, request.at("content").at("application/json").at("schema"));
+    const auto request_ref = JsonContentSchema(request);
+    const auto schema = Deref(doc, request_ref);
     const auto fields = terminal ? std::set<std::string>{"worker_id", "outcome"}
                                  : std::set<std::string>{"worker_id"};
     Require(schema.at("type") == "object" && schema.at("additionalProperties") == false &&
                 Strings(schema.at("required")) == fields &&
                 schema.at("properties").size() == fields.size(),
             "wrong closed Worker request fields");
-    const auto worker_id = Deref(doc, schema.at("properties").at("worker_id"));
-    const auto v4 = std::regex(worker_id.at("pattern").get<std::string>());
-    Require(worker_id.at("type") == "string" && std::regex_match(retired::Worker(1).value, v4) &&
-                !std::regex_match(retired::Job(1).value, v4) &&
-                !std::regex_match(std::string("550E8400-e29b-41d4-a716-000000000001"), v4),
-            "worker_id schema must be canonical lowercase UUIDv4");
+    const auto worker_ref = schema.at("properties").at("worker_id");
+    const auto worker_id = Deref(doc, worker_ref);
+    Require(worker_id.at("type") == "string" && worker_id.at("pattern") == v4,
+            "worker_id pattern must pin canonical lowercase UUIDv4");
+    CheckWorkerInstances(doc, worker_ref,
+                         {{retired::Worker(1).value},
+                          {retired::Job(1).value, "550E8400-e29b-41d4-a716-000000000001",
+                           "550e8400-e29b-41d4-7716-000000000001", 4}},
+                         "worker_id");
+    const auto body = Json::parse(Body(terminal ? "completed" : ""));
+    auto bad_worker = body;
+    bad_worker["worker_id"] = retired::Job(1).value;
+    auto typed_worker = body;
+    typed_worker["worker_id"] = 1;
+    auto extra = body;
+    extra["extension"] = true;
+    WorkerSchemaVectors bodies{{body},
+                               {Json::array(), Json::object(), bad_worker, typed_worker, extra}};
     if (terminal) {
       const auto outcome = Deref(doc, schema.at("properties").at("outcome"));
       Require(outcome.at("type") == "string" &&
                   Strings(outcome.at("enum")) == std::set<std::string>{"completed", "failed"},
               "wrong outcome vocabulary");
+      bodies.valid.push_back(Json::parse(Body("failed")));
+      bodies.invalid.push_back(Json::parse(Body("succeeded")));
+      bodies.invalid.push_back(Json::parse(Body()));
+      auto wrong_outcome_type = body;
+      wrong_outcome_type["outcome"] = true;
+      bodies.invalid.push_back(std::move(wrong_outcome_type));
+    } else {
+      bodies.invalid.push_back(Json::parse(Body("failed")));
     }
+    CheckWorkerInstances(doc, request_ref, bodies,
+                         terminal ? "outcome request" : "running request");
     const auto& answers = operation.at("responses");
+    std::set<std::string> statuses =
+        terminal ? std::set<std::string>{"200", "202"} : std::set<std::string>{"204"};
+    for (const auto& error : error_labels) statuses.emplace(error.first);
+    Require(ObjectKeys(answers) == statuses, "Worker operation declares an incorrect status set");
     for (const auto status : {"400", "404", "405", "408", "409", "413", "414", "415", "422", "431",
                               "500", "501", "503"}) {
       const auto answer = Deref(doc, answers.at(status));
-      const auto err = Deref(doc, answer.at("content").at("application/json").at("schema"));
+      const auto error_ref = JsonContentSchema(answer);
+      const auto err = Deref(doc, error_ref);
       const auto contents = Deref(doc, err.at("properties").at("error"));
-      Require(Strings(err.at("required")).contains("error") &&
+      Require(Strings(err.at("required")) == std::set<std::string>{"error"} &&
                   Strings(contents.at("required")) ==
                       std::set<std::string>{"code", "details", "domain", "message"},
               "wrong Worker error envelope schema");
+      const auto details = Deref(doc, contents.at("properties").at("details"));
+      Require(details.at("type") == "object" && details.at("maxProperties") == 0,
+              "Worker error details must be pinned to an empty object");
       const auto description = answer.at("description").get<std::string>();
-      std::set<std::string, std::less<>> documented;
+      std::set<std::string> documented;
       for (auto match = std::sregex_iterator(description.begin(), description.end(), error_label);
-           match != std::sregex_iterator{}; ++match)
-        documented.insert(match->str());
+           match != std::sregex_iterator{}; ++match) {
+        const auto label = match->str();
+        // The 415 description also names the supported media type, not an error label.
+        if (label != "application/json") documented.insert(label);
+      }
+      std::set<std::string> expected;
       for (const auto& [expected_status, label] : error_labels) {
-        Require(documented.contains(label) == (expected_status == status),
-                std::string(terminal ? "outcome" : "running") + " response " + status +
-                    " misdocuments " + std::string(label) + " (required under " +
-                    std::string(expected_status) + ")");
+        const bool terminal_only =
+            label == "worker/running_not_reported" || label == "worker/report_conflict";
+        if (status == expected_status && (terminal || !terminal_only)) expected.emplace(label);
+      }
+      const auto route_status = std::string(terminal ? "outcome " : "running ") + status;
+      Require(documented == expected, route_status + " declares an incorrect literal error set");
+      const auto& label = *expected.begin();
+      const auto delimiter = label.find('/');
+      const Json error{{"domain", label.substr(0, delimiter)},
+                       {"code", label.substr(delimiter + 1)},
+                       {"message", "example"},
+                       {"details", Json::object()}};
+      const Json envelope{{"error", error}};
+      auto nonempty_details = envelope;
+      nonempty_details["error"]["details"]["extra"] = true;
+      auto details_array = envelope;
+      details_array["error"]["details"] = Json::array();
+      auto missing_message = envelope;
+      missing_message["error"].erase("message");
+      auto wrong_domain_type = envelope;
+      wrong_domain_type["error"]["domain"] = 1;
+      CheckWorkerInstances(doc, error_ref,
+                           {{envelope},
+                            {Json::object(), error, nonempty_details, details_array,
+                             missing_message, wrong_domain_type}},
+                           route_status + " error");
+      if (std::string_view(status) == "405") {
+        const auto& headers = answer.at("headers");
+        Require(ObjectKeys(headers) == std::set<std::string>{"Allow"},
+                "Worker 405 must declare the Allow header");
+        const auto allow = Deref(doc, headers.at("Allow"));
+        Require(allow.at("required") == true, "Worker 405 Allow header must be required");
+        const auto allow_ref = allow.at("schema");
+        const auto allow_schema = Deref(doc, allow_ref);
+        Require(allow_schema.at("type") == "string" && allow_schema.at("const") == "POST",
+                "Worker 405 Allow header must be exactly POST");
+        CheckWorkerInstances(doc, allow_ref, {{"POST"}, {"GET", "POST, GET", true}}, "405 Allow");
       }
     }
     if (!terminal) {
@@ -310,7 +490,8 @@ void OpenApiContract() {
       Require(!answers.contains("204"), "outcome must not advertise 204");
       for (const bool acknowledged : {false, true}) {
         const auto answer = Deref(doc, answers.at(acknowledged ? "200" : "202"));
-        const auto value = Deref(doc, answer.at("content").at("application/json").at("schema"));
+        const auto ack_ref = JsonContentSchema(answer);
+        const auto value = Deref(doc, ack_ref);
         const auto ack = Deref(doc, value.at("properties").at("acknowledged"));
         Require(value.at("type") == "object" &&
                     Strings(value.at("required")).contains("acknowledged") &&
@@ -318,6 +499,14 @@ void OpenApiContract() {
                     (ack.value("const", Json()) == acknowledged ||
                      ack.value("enum", Json()) == Json::array({acknowledged})),
                 "ACK response code and boolean schema disagree");
+        const Json plain{{"acknowledged", acknowledged}};
+        const Json extended{{"acknowledged", acknowledged}, {"extension", 1}};
+        const Json opposite{{"acknowledged", !acknowledged}};
+        const Json string_value{{"acknowledged", acknowledged ? "true" : "false"}};
+        CheckWorkerInstances(
+            doc, ack_ref,
+            {{plain, extended}, {Json::object(), Json::array(), opposite, string_value}},
+            acknowledged ? "200 acknowledgment" : "202 acknowledgment");
       }
     }
   }

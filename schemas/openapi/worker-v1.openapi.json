@@ -33,7 +33,7 @@
           "404": { "$ref": "#/components/responses/NotFound" },
           "405": { "$ref": "#/components/responses/MethodNotAllowed" },
           "408": { "$ref": "#/components/responses/Timeout" },
-          "409": { "$ref": "#/components/responses/Conflict" },
+          "409": { "$ref": "#/components/responses/RunningConflict" },
           "413": { "$ref": "#/components/responses/PayloadTooLarge" },
           "414": { "$ref": "#/components/responses/TargetTooLong" },
           "415": { "$ref": "#/components/responses/UnsupportedMediaType" },
@@ -144,8 +144,12 @@
         "description": "request/request_timeout while receiving the request.",
         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
       },
+      "RunningConflict": {
+        "description": "worker/worker_mismatch or worker/process_exited. Reducer refusals use the job domain and an ADR-0002 rejection reason such as job/event_not_allowed_in_state.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
+      },
       "Conflict": {
-        "description": "worker/worker_mismatch, worker/process_exited, or worker/running_not_reported or worker/report_conflict. Reducer refusals use the job domain and an ADR-0002 rejection reason such as job/event_not_allowed_in_state.",
+        "description": "worker/worker_mismatch, worker/process_exited, worker/running_not_reported, or worker/report_conflict. Reducer refusals use the job domain and an ADR-0002 rejection reason such as job/event_not_allowed_in_state.",
         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
       },
       "PayloadTooLarge": {
@@ -169,7 +173,7 @@
         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
       },
       "Internal": {
-        "description": "service/internal. The error can follow a recorded report if the post-commit read failed.",
+        "description": "service/internal. For the outcome operation only, this error can follow a recorded report if the post-commit read failed.",
         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
       },
       "NotImplemented": {
