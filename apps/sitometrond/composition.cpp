@@ -748,8 +748,20 @@ bool Phase1Composition::Start(std::string& error) {
                     impl_->identity.get()};
     impl_->orchestrator = std::make_unique<JobOrchestrator>(config);
     impl_->producer->Start(*impl_->orchestrator);
+    std::vector<core::internal::JobLaunchInputs> inputs;
+    inputs.reserve(impl_->applications.size());
+    for (const auto& application : impl_->applications)
+      inputs.emplace_back(core::StableId{application.application_id}, application.version,
+                          core::Digest{application.bundle_sha256});
+    impl_->backend = MakeJobBackend(*impl_->orchestrator, config.max_jobs, replayed.jobs, inputs);
+    impl_->server = std::make_unique<http::Server>(impl_->config.http, *impl_->backend);
     std::optional<std::string> worker_endpoint;
     if (worker_options) {
+      // Reserve the REST endpoint before automatic Worker port allocation. Neither accepts yet.
+      if (!impl_->server->Bind(error)) {
+        Stop();
+        return false;
+      }
       impl_->worker_backend = MakeWorkerBackend(*impl_->orchestrator, impl_->worker_hook);
       impl_->worker_server =
           std::make_unique<http::Server>(*worker_options, *impl_->worker_backend);
@@ -784,14 +796,9 @@ bool Phase1Composition::Start(std::string& error) {
       Stop();
       return false;
     }
-    std::vector<core::internal::JobLaunchInputs> inputs;
-    inputs.reserve(impl_->applications.size());
-    for (const auto& application : impl_->applications)
-      inputs.emplace_back(core::StableId{application.application_id}, application.version,
-                          core::Digest{application.bundle_sha256});
-    impl_->backend = MakeJobBackend(*impl_->orchestrator, config.max_jobs, replayed.jobs, inputs);
-    impl_->server = std::make_unique<http::Server>(impl_->config.http, *impl_->backend);
-    if (!impl_->server->Start(error)) {
+    const bool rest_started =
+        worker_options ? impl_->server->StartListening(error) : impl_->server->Start(error);
+    if (!rest_started) {
       Stop();
       return false;
     }
@@ -937,7 +944,7 @@ std::size_t Phase1Composition::writer_turn_count() const noexcept {
 }
 
 std::uint16_t Phase1Composition::listen_port() const noexcept {
-  return impl_->server ? impl_->server->port() : 0;
+  return impl_->started && impl_->server ? impl_->server->port() : 0;
 }
 
 std::uint16_t Phase1Composition::worker_listen_port() const noexcept {
