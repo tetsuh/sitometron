@@ -235,15 +235,17 @@ void OutcomeRecordedThenAcknowledged() {
     fixture.Apply(plan, 6, 9);
     DurablePrefix(fixture, before_terminal.path());
     const auto initial = fixture.writer->ack_authorization_count();
-    retired::Hold held(*fixture.writer, internal::WriterPhase::kAfterApply);
-    const auto terminal = SubmitHeld(fixture, retired::Terminal(1, state), held);
-    Require(core::IsTerminalState(fixture.Snapshot().state) &&
-                fixture.writer->ack_authorization_count() == initial,
-            "fixture did not stop between terminal install and ACK effect");
-    NoWriterChange(fixture, [&] { Ack(fixture.Report(outcome), false); });
-    DurablePrefix(fixture, after_terminal.path());
-    held.Release();
-    Completed(fixture, terminal);
+    {
+      retired::Hold held(*fixture.writer, internal::WriterPhase::kAfterApply);
+      const auto terminal = SubmitHeld(fixture, retired::Terminal(1, state), held);
+      Require(core::IsTerminalState(fixture.Snapshot().state) &&
+                  fixture.writer->ack_authorization_count() == initial,
+              "fixture did not stop between terminal install and ACK effect");
+      NoWriterChange(fixture, [&] { Ack(fixture.Report(outcome), false); });
+      DurablePrefix(fixture, after_terminal.path());
+      held.Release();
+      Completed(fixture, terminal);
+    }
     Ack(fixture.Report(outcome), true);
     const auto port = fixture.worker_port;
     fixture.Stop();

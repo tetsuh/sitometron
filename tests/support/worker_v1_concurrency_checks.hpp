@@ -169,14 +169,16 @@ void NotReadyAndBusy() {
     Running(fixture.Report());
     Ack(fixture.Report("completed"), false);
     fixture.Finalize();
-    retired::Hold committing(*fixture.writer, internal::WriterPhase::kAfterCommit);
-    const auto exit = SubmitHeld(fixture, retired::Exit(1), committing);
-    Require(!fixture.Snapshot().process_exit_confirmed, "exit snapshot installed before barrier");
-    Ack(fixture.Report("completed"), true);
-    DurablePrefix(fixture, checkpoint.path());
     const auto port = fixture.worker_port;
-    committing.Release();
-    Completed(fixture, exit);
+    {
+      retired::Hold committing(*fixture.writer, internal::WriterPhase::kAfterCommit);
+      const auto exit = SubmitHeld(fixture, retired::Exit(1), committing);
+      Require(!fixture.Snapshot().process_exit_confirmed, "exit snapshot installed before barrier");
+      Ack(fixture.Report("completed"), true);
+      DurablePrefix(fixture, checkpoint.path());
+      committing.Release();
+      Completed(fixture, exit);
+    }
     fixture.Stop();
     Fixture restored(checkpoint.path(), 4, port);
     NoWriterChange(restored,

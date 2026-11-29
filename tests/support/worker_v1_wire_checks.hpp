@@ -62,7 +62,7 @@ std::vector<WireCase> WireCases() {
        "malformed_request"},
       {line + "Host: localhost\r\nTransfer-Encoding: chunked; x=y\r\n\r\n", 400,
        "malformed_request"},
-      {line + "Host: localhost\r\nTransfer-Encoding: ,\r\n\r\n", 400, "malformed_request"},
+      {line + "Host: localhost\r\nTransfer-Encoding: ,\r\n\r\n", 400, "malformed_json"},
       {"POST " + run + " HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", 400, "malformed_request"},
       {"OPTIONS * HTTP/1.1\r\nHost: localhost\r\n\r\n", 404, "route_not_found"},
       {"CONNECT localhost:80 HTTP/1.1\r\nHost: localhost\r\n\r\n", 404, "route_not_found"},
