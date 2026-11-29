@@ -116,9 +116,28 @@ void ClientScript(const std::vector<ClientStep>& steps, worker::Finished wanted,
           "test Worker stopped or retried incorrectly");
 }
 
+void ClientAckExtensions(const ClientStep& ack) {
+  const auto body = R"({"acknowledged":true,"extension":1e400})";
+  const std::string bom_body =
+      "\xef\xbb\xbf"
+      R"({"acknowledged":true})";
+  std::string failures;
+  const auto check = [&](std::string_view label, const std::vector<ClientStep>& steps) {
+    try {
+      ClientScript(steps, worker::Finished::kAcknowledged, steps.size());
+    } catch (const std::exception& error) {
+      failures += "\n  " + std::string(label) + ": " + error.what();
+    }
+  };
+  check("valid 1e400 extension did not acknowledge", {{ReplyBytes(200, body), {}, 200}});
+  check("leading UTF-8 BOM did not trigger retry", {{ReplyBytes(200, bom_body), {}, 200}, ack});
+  Require(failures.empty(), "scripted ACK extension/BOM cases failed:" + failures);
+}
+
 void ClientRetries() {
   const auto pending = ClientStep{ReplyBytes(202, R"({"acknowledged":false})"), {}, 202};
   const auto ack = ClientStep{ReplyBytes(200, R"({"acknowledged":true,"extension":1})"), {}, 200};
+  ClientAckExtensions(ack);
   const auto no_ack = [](std::string_view value) {
     return ClientStep{ReplyBytes(200, value), {}, 200};
   };
