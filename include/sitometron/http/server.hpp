@@ -67,9 +67,12 @@ class Backend {
                                             const std::string& principal) = 0;
 };
 
+class WorkerBackend;
+
 class Server final {
  public:
   Server(Options options, Backend& backend);
+  Server(Options options, WorkerBackend& backend);
   ~Server();
   Server(const Server&) = delete;
   Server& operator=(const Server&) = delete;
@@ -85,6 +88,7 @@ class Server final {
   struct Impl;
 
  private:
+  friend class ServerAccess;
   std::unique_ptr<Impl> impl_;
 };
 

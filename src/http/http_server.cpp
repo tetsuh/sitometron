@@ -39,6 +39,8 @@
 #include <vector>
 
 #include "sitometron/http/server.hpp"
+#include "sitometron/http/server_access.hpp"
+#include "sitometron/http/worker_backend.hpp"
 
 namespace sitometron::http {
 namespace {
@@ -695,9 +697,31 @@ ResponseSpec ErrorResponse(int status, std::string_view domain, std::string_view
   return {status, ErrorBody(domain, code, message), std::nullopt};
 }
 
-enum class Route : std::uint8_t { kNone, kJobs, kJob, kCancel, kHealth, kReady };
+enum class Route : std::uint8_t {
+  kNone,
+  kJobs,
+  kJob,
+  kCancel,
+  kHealth,
+  kReady,
+  kWorkerRunning,
+  kWorkerOutcome
+};
 
-Route ClassifyRoute(std::string_view path, std::string& job_id) {
+Route ClassifyWorkerRoute(std::string_view path, std::string& job_id) {
+  constexpr std::string_view prefix = "/worker/v1/jobs/";
+  if (!path.starts_with(prefix)) return Route::kNone;
+  const auto rest = path.substr(prefix.size());
+  const auto separator = rest.find('/');
+  if (separator == 0 || separator == std::string_view::npos) return Route::kNone;
+  const auto action = rest.substr(separator);
+  if (action != "/running" && action != "/outcome") return Route::kNone;
+  job_id = rest.substr(0, separator);
+  return action == "/running" ? Route::kWorkerRunning : Route::kWorkerOutcome;
+}
+
+Route ClassifyRoute(std::string_view path, std::string& job_id, bool worker = false) {
+  if (worker) return ClassifyWorkerRoute(path, job_id);
   if (path == "/v1/jobs") return Route::kJobs;
   if (path == "/v1/health") return Route::kHealth;
   if (path == "/v1/ready") return Route::kReady;
@@ -722,6 +746,8 @@ std::string MethodAllow(Route route) {
     case Route::kJob:
       return "GET";
     case Route::kCancel:
+    case Route::kWorkerRunning:
+    case Route::kWorkerOutcome:
       return "POST";
     case Route::kHealth:
     case Route::kReady:
@@ -736,7 +762,8 @@ bool MethodAllowed(Route route, std::string_view method) {
   if (route == Route::kJobs) return method == "GET" || method == "POST";
   if (route == Route::kJob || route == Route::kHealth || route == Route::kReady)
     return method == "GET";
-  if (route == Route::kCancel) return method == "POST";
+  if (route == Route::kCancel || route == Route::kWorkerRunning || route == Route::kWorkerOutcome)
+    return method == "POST";
   return false;
 }
 
@@ -763,8 +790,8 @@ Json ParseJson(std::string_view body) {
   }
 }
 
-bool CanonicalJobId(std::string_view id) {
-  if (id.size() != 36 || id[14] != '7' ||
+bool CanonicalUuid(std::string_view id, char version) {
+  if (id.size() != 36 || id[14] != version ||
       std::string_view("89ab").find(id[19]) == std::string_view::npos)
     return false;
   for (std::size_t index = 0; index < id.size(); ++index) {
@@ -886,7 +913,7 @@ ResponseSpec DispatchRequest(const RequestInfo& request, std::string_view body, 
       (body_present && route != Route::kCancel))
     return ErrorResponse(422, "request", "validation_failed", "the request body is not allowed");
   if (route == Route::kJob || route == Route::kCancel) {
-    if (!CanonicalJobId(ignored_job_id))
+    if (!CanonicalUuid(ignored_job_id, '7'))
       return ErrorResponse(400, "request", "invalid_job_id", "the Job identifier is not valid");
     if (route == Route::kCancel)
       return JobResponse(backend.CancelJob(ignored_job_id, principal), false);
@@ -903,6 +930,79 @@ ResponseSpec Dispatch(const RequestInfo& request, std::string_view body, Backend
                       const std::string& principal) {
   try {
     return DispatchRequest(request, body, backend, principal);
+  } catch (...) {
+    return InternalError();
+  }
+}
+
+ResponseSpec WorkerResponse(const WorkerReply& reply) {
+  using enum WorkerReplyCode;
+  switch (reply.code) {
+    case kRunningAccepted:
+      return {204, {}, std::nullopt};
+    case kRecorded:
+      return {202, R"({"acknowledged":false})", std::nullopt};
+    case kAcknowledged:
+      return {200, R"({"acknowledged":true})", std::nullopt};
+    case kJobNotFound:
+      return ErrorResponse(404, "job", "job_not_found", "there is no such Job");
+    case kWorkerMismatch:
+      return ErrorResponse(409, "worker", "worker_mismatch", "the Worker does not match the Job");
+    case kProcessExited:
+      return ErrorResponse(409, "worker", "process_exited", "the process exit is confirmed");
+    case kLaunchNotObserved:
+      return ErrorResponse(503, "worker", "launch_not_observed", "the launch was not observed");
+    case kRunningNotReported:
+      return ErrorResponse(409, "worker", "running_not_reported", "running was not reported");
+    case kServiceFailed:
+      return ErrorResponse(503, "service", "service_failed", "the service has failed");
+    case kNotReady:
+      return ErrorResponse(503, "service", "not_ready", "the service is not ready");
+    case kBusy:
+      return ErrorResponse(503, "service", "busy", "the service is busy");
+    case kReportConflict:
+      return ErrorResponse(409, "worker", "report_conflict",
+                           "a conflicting report is recorded or pending");
+    case kReducerRejected:
+      return ErrorResponse(409, "job", reply.rejection, "the Job refused the report");
+    case kInternal:
+      return InternalError();
+  }
+  return InternalError();
+}
+
+ResponseSpec DispatchWorker(Route route, std::string job_id, std::string_view body,
+                            WorkerBackend& backend, const WorkerTestHook& hook) {
+  try {
+    const auto value = ParseJson(body);
+    if (value.is_discarded())
+      return ErrorResponse(400, "request", "malformed_json", "the body is not valid JSON");
+    const auto terminal = route == Route::kWorkerOutcome;
+    const auto invalid = [] {
+      return ErrorResponse(422, "request", "validation_failed", "the Worker report is not valid");
+    };
+    if (!value.is_object() || value.size() != (terminal ? 2U : 1U) ||
+        !value.contains("worker_id") || !value.at("worker_id").is_string())
+      return invalid();
+    const auto& worker_id = value.at("worker_id").get_ref<const std::string&>();
+    if (!CanonicalUuid(worker_id, '4')) return invalid();
+    auto kind = WorkerReportKind::kRunning;
+    if (terminal) {
+      if (!value.contains("outcome") || !value.at("outcome").is_string()) return invalid();
+      const auto& outcome = value.at("outcome").get_ref<const std::string&>();
+      if (outcome == "completed")
+        kind = WorkerReportKind::kCompleted;
+      else if (outcome == "failed")
+        kind = WorkerReportKind::kFailed;
+      else
+        return invalid();
+    }
+    if (!CanonicalUuid(job_id, '7'))
+      return ErrorResponse(400, "request", "invalid_job_id", "the Job identifier is not valid");
+    const auto reply = backend.Report({std::move(job_id), worker_id, kind});
+    if (reply.code == WorkerReplyCode::kProcessExited)
+      (void)hook.Visit("worker_answer:409:process_exited");
+    return WorkerResponse(reply);
   } catch (...) {
     return InternalError();
   }
@@ -1154,10 +1254,14 @@ ResponseSpec ParserErrorResponse(const ErrorCode& error) {
 
 struct Server::Impl {
   Impl(Options value, Backend& backend_value)
-      : options(std::move(value)), backend(backend_value), acceptor(io) {}
+      : options(std::move(value)), backend(&backend_value), acceptor(io) {}
+  Impl(Options value, WorkerBackend& backend_value)
+      : options(std::move(value)), worker_backend(&backend_value), acceptor(io) {}
 
   Options options;
-  Backend& backend;
+  Backend* backend = nullptr;
+  WorkerBackend* worker_backend = nullptr;
+  WorkerTestHook worker_hook;
   asio::io_context io;
   tcp::acceptor acceptor;
   std::atomic_bool stopping{false};
@@ -1187,7 +1291,7 @@ asio::awaitable<bool> WriteRaw(tcp::socket& socket, std::string_view bytes) {
 asio::awaitable<bool> WriteResponse(tcp::socket& socket, const ResponseSpec& spec,
                                     bool suppress_body = false) {
   http::response<http::string_body> response{static_cast<http::status>(spec.status), 11};
-  response.set(http::field::content_type, "application/json");
+  if (spec.status != 204) response.set(http::field::content_type, "application/json");
   if (spec.allow) response.set(http::field::allow, *spec.allow);
   if (spec.location) response.set(http::field::location, *spec.location);
   if (suppress_body) {
@@ -1222,7 +1326,8 @@ bool RequestLineHasParserError(std::string_view bytes, std::size_t line_end) {
   return error == http::error::bad_version;
 }
 
-asio::awaitable<HeaderRead> ReadHeader(tcp::socket& socket, const Options& options) {
+asio::awaitable<HeaderRead> ReadHeader(tcp::socket& socket, const Options& options,
+                                       const WorkerTestHook& hook) {
   HeaderRead result;
   std::string bytes;
   std::array<char, 4096> buffer{};
@@ -1230,6 +1335,7 @@ asio::awaitable<HeaderRead> ReadHeader(tcp::socket& socket, const Options& optio
   bool head_request_checked = false;
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(options.header_timeout_ms);
+  const bool expire = !hook.Visit("header_receive");
   for (;;) {
     std::size_t leading = 0;
     while (leading < bytes.size()) {
@@ -1280,7 +1386,7 @@ asio::awaitable<HeaderRead> ReadHeader(tcp::socket& socket, const Options& optio
       co_return result;
     }
     const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) {
+    if (expire || now >= deadline) {
       result.result = HeaderRead::Result::kTimeout;
       co_return result;
     }
@@ -1305,7 +1411,7 @@ asio::awaitable<HeaderRead> ReadHeader(tcp::socket& socket, const Options& optio
 }
 
 asio::awaitable<void> HandleConnection(tcp::socket socket, Server::Impl& impl) {
-  const auto header = co_await ReadHeader(socket, impl.options);
+  const auto header = co_await ReadHeader(socket, impl.options, impl.worker_hook);
   const bool head = header.head_request;
   if (header.result == HeaderRead::Result::kTimeout) {
     (void)co_await WriteResponse(
@@ -1347,7 +1453,8 @@ asio::awaitable<void> HandleConnection(tcp::socket socket, Server::Impl& impl) {
   }
 
   std::string job_id;
-  const auto route_kind = ClassifyRoute(request.target_info.path, job_id);
+  const auto route_kind =
+      ClassifyRoute(request.target_info.path, job_id, impl.worker_backend != nullptr);
   if (request.target_info.has_query || request.target_info.kind == TargetKind::kNoPath ||
       route_kind == Route::kNone) {
     (void)co_await WriteResponse(
@@ -1445,7 +1552,7 @@ asio::awaitable<void> HandleConnection(tcp::socket socket, Server::Impl& impl) {
   std::array<char, 4096> buffer{};
   while (body_present && !parser.is_done()) {
     const auto now = std::chrono::steady_clock::now();
-    if (now >= body_deadline) {
+    if (!impl.worker_hook.Visit("body_receive") || now >= body_deadline) {
       (void)co_await WriteResponse(socket,
                                    ErrorResponse(408, "request", "request_timeout",
                                                  "the request body was not received in time"),
@@ -1490,7 +1597,11 @@ asio::awaitable<void> HandleConnection(tcp::socket socket, Server::Impl& impl) {
     }
   }
   body_bytes = parser.is_done() ? parser.get().body() : std::string{};
-  const auto response = Dispatch(request, body_bytes, impl.backend, impl.options.cancel_principal);
+  const auto response =
+      impl.worker_backend
+          ? DispatchWorker(route_kind, std::move(job_id), body_bytes, *impl.worker_backend,
+                           impl.worker_hook)
+          : Dispatch(request, body_bytes, *impl.backend, impl.options.cancel_principal);
   (void)co_await WriteResponse(socket, response, head);
 }
 
@@ -1510,7 +1621,14 @@ asio::awaitable<void> AcceptLoop(Server::Impl& impl) {
 Server::Server(Options options, Backend& backend)
     : impl_(std::make_unique<Impl>(std::move(options), backend)) {}
 
+Server::Server(Options options, WorkerBackend& backend)
+    : impl_(std::make_unique<Impl>(std::move(options), backend)) {}
+
 Server::~Server() { Stop(); }
+
+void ServerAccess::InstallWorkerHook(Server& server, WorkerTestHook hook) noexcept {
+  server.impl_->worker_hook = hook;
+}
 
 bool Server::Bind(std::string& error) {
   if (impl_->acceptor.is_open()) {

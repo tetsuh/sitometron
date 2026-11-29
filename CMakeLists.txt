@@ -188,6 +188,7 @@ if(SITOMETRON_ENABLE_HTTP)
   add_library(sitometron::http ALIAS sitometron_http)
   target_include_directories(
     sitometron_http
+    PRIVATE src/http
     PUBLIC
       $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
       $<INSTALL_INTERFACE:include>)
@@ -247,8 +248,9 @@ sitometron_enable_sanitizers(sitometron_journal)
 add_executable(sitometrond apps/sitometrond/main.cpp)
 target_include_directories(sitometrond PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(SITOMETRON_ENABLE_HTTP)
-  add_library(sitometrond_composition STATIC apps/sitometrond/composition.cpp)
-  target_include_directories(sitometrond_composition PRIVATE src/core src/process)
+  add_library(sitometrond_composition STATIC
+    apps/sitometrond/composition.cpp apps/sitometrond/worker_backend.cpp)
+  target_include_directories(sitometrond_composition PRIVATE src/core src/http src/process)
   target_link_libraries(
     sitometrond_composition
     PRIVATE

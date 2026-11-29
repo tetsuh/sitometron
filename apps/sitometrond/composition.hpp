@@ -51,6 +51,11 @@ struct ParseResult {
 
 [[nodiscard]] ParseResult ParseStartupOptions(const std::vector<std::string>& args);
 
+// Private fixture entry: serves the actual Worker adapter against the supplied writer.
+[[nodiscard]] std::shared_ptr<http::Server> StartWorkerListenerForTest(
+    const StartupConfig&, core::internal::JobOrchestrator&, void*,
+    bool (*)(void*, std::string_view), std::string& error);
+
 class Phase1Composition final {
  public:
   explicit Phase1Composition(StartupConfig config,
