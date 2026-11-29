@@ -162,6 +162,31 @@ void RequestVectors(Fixture& fixture) {
   Require(fixture.Counts() == counts, "a request refusal entered ingress or wrote the Journal");
 }
 
+void EmptyWorkerJobIds(Fixture& fixture) {
+  const auto counts = fixture.Counts();
+  std::string failures;
+  for (const std::string_view action : {"running", "outcome"}) {
+    const auto path = "/worker/v1/jobs//" + std::string(action);
+    const auto valid = Body(action == "outcome" ? "completed" : "");
+    auto invalid = Json::parse(valid);
+    invalid["worker_id"] = 5;
+    const auto check = [&](std::string_view body, int status, std::string_view code) {
+      try {
+        const auto response = fixture.Exchange(Request("POST", path, std::string(body)));
+        Error(response, status, "request", code);
+        NoLeak(response);
+      } catch (const std::exception& error) {
+        failures += "\n  " + path + " (expected " + std::string(code) + "): " + error.what();
+      }
+    };
+    check(valid, 400, "invalid_job_id");
+    check(invalid.dump(), 422, "validation_failed");
+    check("{", 400, "malformed_json");
+  }
+  Require(fixture.Counts() == counts, "an empty Job ID request entered ingress or the Journal");
+  Require(failures.empty(), "empty Worker Job ID cases failed:" + failures);
+}
+
 void RequestRules() {
   proc::Directory directory;
   Fixture fixture(directory.path());
@@ -188,6 +213,7 @@ void RequestRules() {
             413, "payload_too_large"}})
     Error(WithContinue(target, req, false), status, "request", code);
   RequestVectors(fixture);
+  EmptyWorkerJobIds(fixture);
 }
 
 std::set<std::string> Strings(const Json& array) {
