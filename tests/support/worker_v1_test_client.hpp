@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <functional>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -140,11 +141,70 @@ inline Reply Exchange(const Endpoint& endpoint, const Report& report, const Expi
   return answer;
 }
 
+inline bool ConsumeAckDigits(std::string_view& text) {
+  const auto end = text.find_first_not_of("0123456789");
+  const auto count = end == std::string_view::npos ? text.size() : end;
+  text.remove_prefix(count);
+  return count != 0;
+}
+
+// Consume one RFC 8259 number lexically, without interpreting its magnitude.
+inline bool ConsumeAckNumber(std::string_view& text) {
+  if (text.starts_with('-')) text.remove_prefix(1);
+  if (text.starts_with('0')) {
+    text.remove_prefix(1);
+  } else if (!ConsumeAckDigits(text)) {
+    return false;
+  }
+  if (text.starts_with('.')) {
+    text.remove_prefix(1);
+    if (!ConsumeAckDigits(text)) return false;
+  }
+  if (text.starts_with('e') || text.starts_with('E')) {
+    text.remove_prefix(1);
+    if (text.starts_with('+') || text.starts_with('-')) text.remove_prefix(1);
+    if (!ConsumeAckDigits(text)) return false;
+  }
+  return text.empty() ||
+         std::string_view(" \t\r\n,]}").find(text.front()) != std::string_view::npos;
+}
+
+// ACK semantics only use a boolean. Replace number tokens (never string bytes) with 0 so
+// the JSON decoder still checks structure, UTF-8 and decoded keys without a native range limit.
+inline std::optional<std::string> NormalizeAckNumbers(std::string_view text) {
+  std::string result;
+  result.reserve(text.size());
+  bool in_string = false;
+  bool escaped = false;
+  while (!text.empty()) {
+    const char first = text.front();
+    if (!in_string && (first == '-' || (first >= '0' && first <= '9'))) {
+      if (!ConsumeAckNumber(text)) return std::nullopt;
+      result.push_back('0');
+      continue;
+    }
+    result.push_back(first);
+    text.remove_prefix(1);
+    if (escaped) {
+      escaped = false;
+    } else if (in_string && first == '\\') {
+      escaped = true;
+    } else if (first == '"') {
+      in_string = !in_string;
+    }
+  }
+  return result;
+}
+
 inline bool Acknowledged(const Reply& reply) {
-  if (reply.status != 200 || reply.body.find('\0') != std::string::npos) return false;
+  if (reply.status != 200 || reply.body.starts_with("\xef\xbb\xbf") ||
+      reply.body.find('\0') != std::string::npos)
+    return false;
+  const auto body = NormalizeAckNumbers(reply.body);
+  if (!body) return false;
   unsigned occurrences = 0;
   const auto value = Json::parse(
-      reply.body,
+      *body,
       [&](int depth, Json::parse_event_t event, Json& leaf) {
         if (depth == 1 && event == Json::parse_event_t::key && leaf == "acknowledged")
           ++occurrences;

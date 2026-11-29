@@ -129,8 +129,21 @@ void ClientAckExtensions(const ClientStep& ack) {
       failures += "\n  " + std::string(label) + ": " + error.what();
     }
   };
-  check("valid 1e400 extension did not acknowledge", {{ReplyBytes(200, body), {}, 200}});
-  check("leading UTF-8 BOM did not trigger retry", {{ReplyBytes(200, bom_body), {}, 200}, ack});
+  const auto response = [](std::string_view payload) {
+    return ClientStep{ReplyBytes(200, payload), {}, 200};
+  };
+  check("valid 1e400 extension did not acknowledge", {response(body)});
+  check("leading UTF-8 BOM did not trigger retry", {response(bom_body), ack});
+  const auto nested =
+      R"({"extension":[-0.1E+400,{"numeric text":"1e+\"-00","acknowledged":false}],"acknowledg\u0065d":true})";
+  check("nested number, escaped string or escaped ACK key did not acknowledge", {response(nested)});
+  check("invalid extension number, invalid escape or numeric ACK did not trigger retry",
+        {response(R"({"acknowledged":true,"extension":01})"),
+         response(R"({"acknowledged":true,"extension":1.})"),
+         response(R"({"acknowledged":true,"extension":1e+})"),
+         response(R"({"acknowledged":true,"extension":1x})"),
+         response(R"({"acknowledged":true,"extension":"\q"})"),
+         response(R"({"acknowledged":1e400})"), ack});
   Require(failures.empty(), "scripted ACK extension/BOM cases failed:" + failures);
 }
 
