@@ -153,14 +153,18 @@ void Status(const Response& response, int expected, std::string_view what) {
                                            std::to_string(response.status));
   Require(response.version == "HTTP/1.1", "expected HTTP/1.1 response");
 }
-void Error(const Response& response, int expected, std::string_view domain, std::string_view code) {
-  Status(response, expected, code);
+void Error(const Response& response, int expected, std::string_view domain_text,
+           std::string_view code_text) {
+  Status(response, expected, code_text);
+  // Compare JSON strings as JSON values so MSVC need not pick a mixed-type equality overload.
+  const auto [domain, code] =
+      std::pair{Json(std::string(domain_text)), Json(std::string(code_text))};
   const auto value = Json::parse(response.body);
   const auto& error = value.at("error");
   Require(response.headers.at("content-type") == "application/json" && value.size() == 1 &&
               error.size() == 4 && error.at("domain") == domain && error.at("code") == code &&
               error.at("message").is_string() && error.at("details") == Json::object(),
-          "wrong envelope for " + std::string(code) + ": " + response.body);
+          "wrong envelope for " + std::string(code_text) + ": " + response.body);
 }
 void Running(const Response& response) {
   Status(response, 204, "running report");
