@@ -81,7 +81,8 @@ class RunnerProducer final {
   // Handles: slots, service, relay. Waiters: slots, relay. All resources precede the listener.
   RunnerProducer(RunnerPort&, std::vector<LaunchSpecification>,
                  std::vector<std::unique_ptr<IngressHandle>>,
-                 std::vector<std::shared_ptr<CapacityWaiter>>, FailureLatch&);
+                 std::vector<std::shared_ptr<CapacityWaiter>>, FailureLatch&,
+                 std::optional<std::string> worker_endpoint = std::nullopt);
   ~RunnerProducer();
   RunnerProducer(const RunnerProducer&) = delete;
   RunnerProducer& operator=(const RunnerProducer&) = delete;

@@ -1630,6 +1630,26 @@ void ServerAccess::InstallWorkerHook(Server& server, WorkerTestHook hook) noexce
   server.impl_->worker_hook = hook;
 }
 
+bool ServerAccess::ValidateWorkerListener(const Options& worker, const Options& rest,
+                                          std::string& error) {
+  boost::system::error_code ec;
+  const auto address = asio::ip::make_address(worker.listen_address, ec);
+  if (ec || !address.is_loopback()) {
+    error = "worker listen address must be loopback";
+    return false;
+  }
+  if (worker.listen_port != 0 && worker.listen_port == rest.listen_port) {
+    const auto other = asio::ip::make_address(rest.listen_address, ec);
+    const bool same_ipv6 = !ec && address.is_v6() && other.is_v6() &&
+                           address.to_v6().to_bytes() == other.to_v6().to_bytes();
+    if (!ec && (address == other || same_ipv6)) {
+      error = "worker and External REST listen endpoints must be distinct";
+      return false;
+    }
+  }
+  return true;
+}
+
 bool Server::Bind(std::string& error) {
   if (impl_->acceptor.is_open()) {
     error = "server is already bound";

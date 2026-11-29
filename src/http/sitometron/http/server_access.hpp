@@ -18,6 +18,8 @@ struct WorkerTestHook {
 class ServerAccess final {
  public:
   static void InstallWorkerHook(Server&, WorkerTestHook) noexcept;
+  static bool ValidateWorkerListener(const Options& worker, const Options& rest,
+                                     std::string& error);
 };
 
 }  // namespace sitometron::http

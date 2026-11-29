@@ -110,7 +110,8 @@ Process& Process::operator=(Process&& other) noexcept {
 }
 Process::operator bool() const noexcept { return state_ != nullptr; }
 Process Process::Spawn(const LaunchSpecification& specification,
-                       const core::ApplicationLaunchRequest& request) {
+                       const core::ApplicationLaunchRequest& request,
+                       const std::optional<std::string>& worker_endpoint) {
   auto native = std::make_unique<NativeProcess>();
   std::vector<std::string> arguments{specification.executable};
   arguments.insert(arguments.end(), specification.arguments.begin(), specification.arguments.end());
@@ -122,12 +123,14 @@ Process Process::Spawn(const LaunchSpecification& specification,
   for (auto** entry = environ; entry != nullptr && *entry != nullptr; ++entry) {
     const std::string_view value(*entry);
     if (!value.starts_with("SITOMETRON_JOB_ID=") && !value.starts_with("SITOMETRON_WORKER_ID=") &&
-        !value.starts_with("SITOMETRON_LAUNCH_OPERATION_ID="))
+        !value.starts_with("SITOMETRON_LAUNCH_OPERATION_ID=") &&
+        !(worker_endpoint && value.starts_with("SITOMETRON_WORKER_ENDPOINT=")))
       environment.emplace_back(value);
   }
   environment.push_back("SITOMETRON_JOB_ID=" + request.job_id.value);
   environment.push_back("SITOMETRON_WORKER_ID=" + request.intent.worker_id.value);
   environment.push_back("SITOMETRON_LAUNCH_OPERATION_ID=" + request.intent.operation_id.value);
+  if (worker_endpoint) environment.push_back("SITOMETRON_WORKER_ENDPOINT=" + *worker_endpoint);
   std::vector<char*> envp;
   envp.reserve(environment.size() + 1);
   for (auto& entry : environment) envp.push_back(entry.data());

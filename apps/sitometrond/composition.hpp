@@ -32,11 +32,17 @@ namespace sitometron::daemon {
     core::internal::JobOrchestrator&, std::size_t, const std::vector<core::Snapshot>&,
     const std::vector<core::internal::JobLaunchInputs>&);
 
+struct WorkerListen {
+  std::string address;
+  std::uint16_t port;
+};
+
 struct StartupConfig {
   std::string journal_path;
   std::optional<std::string> applications_path;
   std::size_t max_jobs = 32;
   http::Options http;
+  std::optional<WorkerListen> worker_listen;
   bool hold_supervisor_for_test = false;
   bool hold_runner_observations_for_test = false;
   bool runner_overflow_for_test = false;
@@ -71,6 +77,8 @@ class Phase1Composition final {
   [[nodiscard]] std::size_t identity_reads() const noexcept;
   [[nodiscard]] std::size_t writer_turn_count() const noexcept;
   [[nodiscard]] std::uint16_t listen_port() const noexcept;
+  [[nodiscard]] std::uint16_t worker_listen_port() const noexcept;
+  void SetWorkerHookForTest(void*, bool (*)(void*, std::string_view)) noexcept;
   bool HandoffProbeSelfTestForTest();
   bool LatchFailureForTest();
   void ExhaustRunnerLaunchInventoryForTest() noexcept;

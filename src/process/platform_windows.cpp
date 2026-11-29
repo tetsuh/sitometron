@@ -28,7 +28,7 @@ std::wstring Wide(std::string_view value) {
     throw std::invalid_argument("process text conversion failed");
   return result;
 }
-bool IdentityKey(std::wstring_view entry) {
+bool OverriddenKey(std::wstring_view entry, bool has_worker_endpoint) {
   const auto end = entry.find(L'=');
   if (end == std::wstring_view::npos) return false;
   std::wstring key(entry.substr(0, end));
@@ -36,21 +36,24 @@ bool IdentityKey(std::wstring_view entry) {
     if (character >= L'a' && character <= L'z')
       character = static_cast<wchar_t>(character - L'a' + L'A');
   return key == L"SITOMETRON_JOB_ID" || key == L"SITOMETRON_WORKER_ID" ||
-         key == L"SITOMETRON_LAUNCH_OPERATION_ID";
+         key == L"SITOMETRON_LAUNCH_OPERATION_ID" ||
+         (has_worker_endpoint && key == L"SITOMETRON_WORKER_ENDPOINT");
 }
-std::vector<wchar_t> Environment(const core::ApplicationLaunchRequest& request) {
+std::vector<wchar_t> Environment(const core::ApplicationLaunchRequest& request,
+                                 const std::optional<std::string>& worker_endpoint) {
   std::unique_ptr<wchar_t, decltype(&::FreeEnvironmentStringsW)> inherited(
       ::GetEnvironmentStringsW(), &::FreeEnvironmentStringsW);
   if (!inherited) throw std::runtime_error("cannot read process environment");
   std::vector<std::wstring> entries;
   for (const wchar_t* entry = inherited.get(); *entry != L'\0';) {
     const std::wstring_view value(entry);
-    if (!IdentityKey(value)) entries.emplace_back(value);
+    if (!OverriddenKey(value, worker_endpoint.has_value())) entries.emplace_back(value);
     entry += value.size() + 1;
   }
   entries.push_back(L"SITOMETRON_JOB_ID=" + Wide(request.job_id.value));
   entries.push_back(L"SITOMETRON_WORKER_ID=" + Wide(request.intent.worker_id.value));
   entries.push_back(L"SITOMETRON_LAUNCH_OPERATION_ID=" + Wide(request.intent.operation_id.value));
+  if (worker_endpoint) entries.push_back(L"SITOMETRON_WORKER_ENDPOINT=" + Wide(*worker_endpoint));
   std::sort(entries.begin(), entries.end(), [](const auto& left, const auto& right) {
     return ::CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_LESS_THAN;
   });
@@ -87,13 +90,14 @@ Process& Process::operator=(Process&& other) noexcept {
 }
 Process::operator bool() const noexcept { return state_ != nullptr; }
 Process Process::Spawn(const LaunchSpecification& specification,
-                       const core::ApplicationLaunchRequest& request) {
+                       const core::ApplicationLaunchRequest& request,
+                       const std::optional<std::string>& worker_endpoint) {
   auto native = std::make_unique<NativeProcess>();
   const auto executable = Wide(specification.executable);
   const auto command = Wide(WindowsCommandLine(specification.executable, specification.arguments));
   std::vector<wchar_t> command_buffer(command.begin(), command.end());
   command_buffer.push_back(L'\0');
-  auto environment = Environment(request);
+  auto environment = Environment(request, worker_endpoint);
   STARTUPINFOW startup{};
   startup.cb = static_cast<DWORD>(sizeof(startup));
   PROCESS_INFORMATION information{};
