@@ -1,0 +1,193 @@
+#ifndef SITOMETRON_TEST_WORKER_V1_TEST_CLIENT_HPP_
+#define SITOMETRON_TEST_WORKER_V1_TEST_CLIENT_HPP_
+
+#include <boost/asio/awaitable.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/redirect_error.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/use_awaitable.hpp>
+#include <boost/asio/write.hpp>
+#include <boost/beast/core/flat_buffer.hpp>
+#include <boost/beast/http.hpp>
+#include <charconv>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace sitometron::test::worker_v1 {
+namespace asio = boost::asio;
+namespace http = boost::beast::http;
+using Tcp = asio::ip::tcp;
+using Json = nlohmann::json;
+
+struct Endpoint {
+  std::string authority;
+  Tcp::endpoint socket;
+};
+
+inline Endpoint ParseEndpoint(std::string_view url) {
+  if (!url.starts_with("http://")) throw std::runtime_error("missing Worker HTTP endpoint");
+  url.remove_prefix(7);
+  const auto colon = url.rfind(':');
+  if (colon == std::string_view::npos || colon == 0)
+    throw std::runtime_error("invalid Worker endpoint authority");
+  auto host = url.substr(0, colon);
+  if (host.starts_with('[') && host.ends_with(']')) host = host.substr(1, host.size() - 2);
+  unsigned port = 0;
+  const auto value = url.substr(colon + 1);
+  const auto result = std::from_chars(value.data(), value.data() + value.size(), port);
+  if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || port == 0 ||
+      port > 65535)
+    throw std::runtime_error("invalid Worker endpoint port");
+  const auto address = asio::ip::make_address(host);
+  if (!address.is_loopback() || host.find('%') != std::string_view::npos)
+    throw std::runtime_error("test Worker requires an unscoped loopback endpoint");
+  return {std::string(url), {address, static_cast<std::uint16_t>(port)}};
+}
+
+struct Report {
+  std::string job;
+  std::string worker;
+  // An empty outcome is a running report, not a terminal outcome with an empty field.
+  std::string outcome;
+  bool operator==(const Report&) const = default;
+  std::string Request(std::string_view authority) const {
+    Json body{{"worker_id", worker}};
+    if (!outcome.empty()) body["outcome"] = outcome;
+    const auto text = body.dump();
+    return "POST /worker/v1/jobs/" + job + (outcome.empty() ? "/running" : "/outcome") +
+           " HTTP/1.1\r\nHost: " + std::string(authority) +
+           "\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+           std::to_string(text.size()) + "\r\n\r\n" + text;
+  }
+};
+
+struct Reply {
+  unsigned status = 0;  // No complete final response.
+  std::string body;
+};
+
+enum class Wait { kFirstHeader, kHeaderAfterInterim, kBody };
+// Non-empty only in clock-free fixtures. The fixture decides at a particular pending read
+// boundary whether to expire this attempt. With no fixture, an ordinary finite deadline applies.
+using ExpireAt = std::function<bool(Wait)>;
+
+inline void EndAttempt(Tcp::socket& socket) {
+  // A composed read can be between native reads while it consumes buffered bytes. Closing
+  // ends the attempt even in that gap; cancelling only the current native read would not.
+  boost::system::error_code ignored;
+  [[maybe_unused]] const auto closed = socket.close(ignored);
+}
+
+inline asio::awaitable<Reply> ExchangeOnce(Tcp::socket& socket, const Endpoint& endpoint,
+                                           std::string_view request, const ExpireAt& expire) {
+  boost::system::error_code ec;
+  const auto token = asio::redirect_error(asio::use_awaitable, ec);
+  co_await socket.async_connect(endpoint.socket, token);
+  if (ec) co_return Reply{};
+  (void)co_await asio::async_write(socket, asio::buffer(request.data(), request.size()), token);
+  if (ec) co_return Reply{};
+  const auto maybe_expire = [&](Wait point) {
+    if (expire && expire(point))
+      asio::post(socket.get_executor(), [&socket] { EndAttempt(socket); });
+  };
+  boost::beast::flat_buffer buffer;
+  bool interim = false;
+  for (;;) {
+    http::response_parser<http::string_body> parser;
+    maybe_expire(interim ? Wait::kHeaderAfterInterim : Wait::kFirstHeader);
+    (void)co_await http::async_read_header(socket, buffer, parser, token);
+    if (ec) co_return Reply{};
+    const auto code = parser.get().result_int();
+    if (code < 200) {
+      interim = true;
+      continue;
+    }
+    if (!parser.is_done()) {
+      maybe_expire(Wait::kBody);
+      (void)co_await http::async_read(socket, buffer, parser, token);
+      if (ec) co_return Reply{};
+    }
+    co_return Reply{code, std::move(parser.get().body())};
+  }
+}
+
+inline Reply Exchange(const Endpoint& endpoint, const Report& report, const ExpireAt& expire = {}) {
+  asio::io_context io;
+  Tcp::socket socket(io);
+  const std::string request = report.Request(endpoint.authority);
+  asio::steady_timer timer(io);
+  if (!expire) {
+    timer.expires_after(std::chrono::seconds(5));
+    timer.async_wait([&](const boost::system::error_code& ec) {
+      if (!ec) EndAttempt(socket);
+    });
+  }
+  Reply answer;
+  asio::co_spawn(io, ExchangeOnce(socket, endpoint, request, expire),
+                 [&](std::exception_ptr error, Reply reply) {
+                   (void)timer.cancel();
+                   if (error) std::rethrow_exception(error);
+                   answer = std::move(reply);
+                 });
+  io.run();
+  return answer;
+}
+
+inline bool Acknowledged(const Reply& reply) {
+  if (reply.status != 200) return false;
+  unsigned occurrences = 0;
+  const auto value = Json::parse(
+      reply.body,
+      [&](int depth, Json::parse_event_t event, Json& leaf) {
+        if (depth == 1 && event == Json::parse_event_t::key && leaf == "acknowledged")
+          ++occurrences;
+        return true;
+      },
+      false);
+  return value.is_object() && occurrences == 1 && value.at("acknowledged").is_boolean() &&
+         value.at("acknowledged") == true;
+}
+
+inline bool FinalRefusal(unsigned status) { return status >= 400 && status < 500 && status != 408; }
+
+enum class Finished { kAcknowledged, kFinalRefusal, kCooperativeStop, kNoRunningAccepted };
+
+template <typename Send, typename Stop, typename AbandonRunning>
+Finished Run(Report terminal, bool start_with_running, Send send, Stop stop,
+             AbandonRunning abandon_running) {
+  if (terminal.outcome != "completed" && terminal.outcome != "failed")
+    throw std::runtime_error("invalid test Worker terminal report");
+  bool running_accepted = false;
+  if (start_with_running) {
+    const Report running{terminal.job, terminal.worker, {}};
+    while (!stop()) {
+      const auto reply = send(running);
+      if (reply.status == 204) {
+        running_accepted = true;
+        break;
+      }
+      if (FinalRefusal(reply.status) || abandon_running()) break;
+    }
+  }
+  if (stop()) return Finished::kCooperativeStop;
+  if (terminal.outcome == "completed" && !running_accepted) return Finished::kNoRunningAccepted;
+  while (!stop()) {
+    const auto reply = send(terminal);
+    if (Acknowledged(reply)) return Finished::kAcknowledged;
+    if (FinalRefusal(reply.status)) return Finished::kFinalRefusal;
+  }
+  return Finished::kCooperativeStop;
+}
+
+}  // namespace sitometron::test::worker_v1
+
+#endif

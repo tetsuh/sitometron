@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "process_child_platform.hpp"
+#include "worker_v1_test_client.hpp"
 
 #ifndef _WIN32
 #include <unistd.h>
@@ -30,6 +31,8 @@ std::string Environment(const char* name) {
 volatile std::sig_atomic_t control_descriptor = -1;
 volatile std::sig_atomic_t ignore_cooperative = 0;
 volatile std::sig_atomic_t requested_status = 0;
+volatile std::sig_atomic_t worker_stop_requested = 0;
+extern "C" void StopWorker(int) { worker_stop_requested = 1; }
 extern "C" void Cooperative(int) {
   if (ignore_cooperative != 0) {
     const char observed = 'T';
@@ -43,12 +46,23 @@ extern "C" void Cooperative(int) {
 }  // namespace
 
 namespace {
+namespace worker = sitometron::test::worker_v1;
+
+void WriteObservation(const std::string& report, const nlohmann::json& observation) {
+  const std::u8string native(report.begin(), report.end());
+  std::ofstream output(std::filesystem::path(native), std::ios::binary);
+  output << observation.dump() << '\n';
+  output.close();
+  if (!output) throw std::runtime_error("test report write failed");
+}
+
 int RunChild(const std::vector<std::string>& arguments) {
   try {
     std::string report = Environment("ISSUE141_TEST_REPORT");
     std::string port = Environment("ISSUE141_TEST_CONTROL_PORT");
     std::string mode = Environment("ISSUE141_TEST_MODE");
     int status = 0;
+    bool fixture_drives_deadlines = false;
     if (const auto value = Environment("ISSUE141_TEST_STATUS"); !value.empty())
       status = std::stoi(value);
     for (std::size_t index = 1; index < arguments.size(); ++index) {
@@ -61,6 +75,8 @@ int RunChild(const std::vector<std::string>& arguments) {
         mode = arguments[++index];
       else if (argument == "--status" && index + 1 < arguments.size())
         status = std::stoi(arguments[++index]);
+      else if (argument == "--fixture-drives-deadlines")
+        fixture_drives_deadlines = true;
     }
     if (report.empty()) throw std::runtime_error("test report path missing");
     const auto cwd = std::filesystem::current_path().u8string();
@@ -82,12 +98,45 @@ int RunChild(const std::vector<std::string>& arguments) {
     if (mode == "descriptor-report")
       observation["open_descriptors"] = sitometron::test::process::OpenDescriptors();
 #endif
-    {
-      const std::u8string native(report.begin(), report.end());
-      std::ofstream output(std::filesystem::path(native), std::ios::binary);
-      output << observation.dump() << '\n';
-      output.close();
-      if (!output) throw std::runtime_error("test report write failed");
+    const auto endpoint = sitometron::test::process::EnvironmentValue("SITOMETRON_WORKER_ENDPOINT");
+    observation["worker_endpoint"] = endpoint ? nlohmann::json(*endpoint) : nlohmann::json(nullptr);
+    WriteObservation(report, observation);
+    if (mode == "worker-completed" || mode == "worker-failed" || mode == "worker-send-and-stop") {
+#ifndef _WIN32
+      if (std::signal(SIGTERM, StopWorker) == SIG_ERR)
+        throw std::runtime_error("test Worker stop registration failed");
+#endif
+      const auto address = worker::ParseEndpoint(endpoint.value_or(""));
+      const bool completed = mode == "worker-completed";
+      bool stop_after_send = false;
+      worker::ExpireAt expired;
+      if (fixture_drives_deadlines) {
+        expired = [&](worker::Wait point) {
+          // A fixture-only cooperative stop after the request was written, before reading any
+          // answer. The original request can still be checked by the daemon after we exit.
+          stop_after_send = mode == "worker-send-and-stop" && point == worker::Wait::kFirstHeader;
+          return stop_after_send;
+        };
+      }
+      const auto finished = worker::Run(
+          {observation.at("job_id"), observation.at("worker_id"),
+           completed ? "completed" : "failed"},
+          completed, [&](const auto& fact) { return worker::Exchange(address, fact, expired); },
+          [&] {
+#ifndef _WIN32
+            return stop_after_send || worker_stop_requested != 0;
+#else
+            return stop_after_send;  // No delivered signal in the Windows runner.
+#endif
+          },
+          [] { return false; });
+      observation["worker_acknowledged"] = finished == worker::Finished::kAcknowledged;
+      observation["worker_cooperatively_stopped"] = finished == worker::Finished::kCooperativeStop;
+      WriteObservation(report, observation);
+      return finished == worker::Finished::kAcknowledged ||
+                     finished == worker::Finished::kCooperativeStop
+                 ? status
+                 : 124;
     }
     if (mode == "exit" && port.empty()) return status;
     if (port.empty()) throw std::runtime_error("test control port missing");

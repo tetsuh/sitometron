@@ -1,0 +1,282 @@
+#ifndef SITOMETRON_TEST_WORKER_V1_RETRY_CHECKS_HPP_
+#define SITOMETRON_TEST_WORKER_V1_RETRY_CHECKS_HPP_
+
+worker::Reply ClientReply(Response response) {
+  return {static_cast<unsigned>(response.status), std::move(response.body)};
+}
+
+std::string ReplyBytes(unsigned status, std::string_view body) {
+  return "HTTP/1.1 " + std::to_string(status) + " Test\r\nContent-Type: application/json\r\n" +
+         "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" +
+         std::string(body);
+}
+
+// Script complete and intentionally incomplete responses over a real loopback stream to exercise
+// the *same* client used by the test child. Its synthetic deadline cancels a pending read while
+// the peer keeps its send side open. No time measurement decides any step.
+struct ClientStep {
+  std::string bytes;
+  std::optional<worker::Wait> expire;
+  unsigned status;
+};
+
+void ClientScript(const std::vector<ClientStep>& steps, worker::Finished wanted,
+                  std::optional<std::size_t> stop_after = std::nullopt) {
+  worker::asio::io_context context;
+  Tcp::acceptor acceptor(context, Local(0));
+  const auto endpoint =
+      worker::ParseEndpoint("http://127.0.0.1:" + std::to_string(acceptor.local_endpoint().port()));
+  const worker::Report terminal{retired::Job(1).value, retired::Worker(1).value, "completed"};
+  std::size_t cursor = 0;
+  const auto finished = worker::Run(
+      terminal, true,
+      [&](const worker::Report& report) {
+        Require(cursor <= steps.size(), "test Worker invented an additional retry");
+        const auto i = cursor++;
+        const ClientStep step = i == 0 ? ClientStep{ReplyBytes(204, ""), {}, 204} : steps.at(i - 1);
+        const auto expected =
+            (i == 0 ? worker::Report{terminal.job, terminal.worker, {}} : terminal)
+                .Request(endpoint.authority);
+        auto peer = std::async(std::launch::async, [&] {
+          Tcp::socket socket(context);
+          acceptor.accept(socket);
+          std::string received(expected.size(), '\0');
+          worker::asio::read(socket, worker::asio::buffer(received));
+          if (!step.bytes.empty()) Write(socket, step.bytes);
+          if (step.expire) {
+            // Keep the socket open until the client's own cancellation causes connection closure.
+            (void)ReadClose(socket);
+          }
+          return received;
+        });
+        bool expiry_called = false;
+        const auto reply = worker::Exchange(endpoint, report, [&](worker::Wait point) {
+          if (step.expire != point) return false;
+          expiry_called = true;
+          return true;
+        });
+        Require(peer.get() == expected,
+                "the test Worker did not resend the identical request bytes");
+        Require(reply.status == step.status && (!step.expire || expiry_called),
+                "partial/interim/final client response classification differed");
+        return reply;
+      },
+      [&] { return stop_after && cursor == *stop_after + 1; }, [] { return false; });
+  Require(finished == wanted && cursor == steps.size() + 1,
+          "test Worker stopped or retried incorrectly");
+}
+
+void ClientRetries() {
+  const auto pending = ClientStep{ReplyBytes(202, R"({"acknowledged":false})"), {}, 202};
+  const auto ack = ClientStep{ReplyBytes(200, R"({"acknowledged":true,"extension":1})"), {}, 200};
+  const auto no_ack = [](std::string_view value) {
+    return ClientStep{ReplyBytes(200, value), {}, 200};
+  };
+  const auto retry = [](unsigned status, std::string_view code) {
+    return ClientStep{ReplyBytes(status, Json{{"error", {{"code", code}}}}.dump()), {}, status};
+  };
+  ClientScript({pending, pending, no_ack(""), no_ack(R"({"acknowledged":false})"),
+                no_ack("not JSON"), no_ack(R"({"acknowledged":false,"acknowledged":true})"),
+                no_ack(R"({"acknowledged":true,"acknowledged":false})"),
+                no_ack(R"({"acknowledged":false,"acknowledg\u0065d":true})"),
+                no_ack(R"({"acknowledged":"true"})"), ack},
+               worker::Finished::kAcknowledged);
+  for (const auto status : {400U, 404U, 409U, 422U})
+    ClientScript({retry(status, "final_refusal")}, worker::Finished::kFinalRefusal);
+  for (const auto& step :
+       {ClientStep{"", worker::Wait::kFirstHeader, 0},
+        ClientStep{std::string(k_continue), worker::Wait::kHeaderAfterInterim, 0},
+        ClientStep{"HTTP/1.1 200 Test\r\nContent-Length: 21\r\n\r\n{\"ack", worker::Wait::kBody,
+                   0}}) {
+    ClientScript({step, pending, step, ack}, worker::Finished::kAcknowledged);
+    ClientScript({step}, worker::Finished::kCooperativeStop, 1);
+  }
+  ClientScript({pending}, worker::Finished::kCooperativeStop, 1);
+  ClientScript({pending, {std::string(k_continue), {}, 0}, ack}, worker::Finished::kAcknowledged);
+  ClientScript({retry(503, "service_failed"),
+                retry(503, "busy"),
+                retry(500, "internal"),
+                retry(408, "request_timeout"),
+                {"", {}, 0}},
+               worker::Finished::kCooperativeStop, 5);
+  ClientScript({pending, retry(503, "code_from_later_version"),
+                retry(500, "code_from_later_version"), retry(408, "code_from_later_version"), ack},
+               worker::Finished::kAcknowledged);
+}
+
+void TerminalTransients(std::string_view outcome) {
+  enum class First {
+    kHeaderTimeout,
+    kBodyTimeout,
+    kUnavailable,
+    kInternal,
+    kLostResponse,
+    kPostReadFailed
+  };
+  enum class Next { kRequestTimeout, kBusy, kUnknown408 };
+  for (const auto& [first, second] : {std::pair{First::kHeaderTimeout, Next::kUnknown408},
+                                      {First::kBodyTimeout, Next::kUnknown408},
+                                      {First::kUnavailable, Next::kRequestTimeout},
+                                      {First::kUnavailable, Next::kBusy},
+                                      {First::kInternal, Next::kRequestTimeout},
+                                      {First::kInternal, Next::kBusy},
+                                      {First::kLostResponse, Next::kRequestTimeout},
+                                      {First::kLostResponse, Next::kBusy},
+                                      {First::kPostReadFailed, Next::kUnknown408}}) {
+    proc::Directory directory;
+    proc::Directory replay;
+    Fixture fixture(directory.path());
+    fixture.Prepare();
+    const auto terminal =
+        worker::Report{retired::Job(1).value, retired::Worker(1).value, std::string(outcome)};
+    const auto terminal_kind =
+        outcome == "failed" ? core::EventType::kWorkerFailed : core::EventType::kWorkerCompleted;
+    unsigned n = 0;
+    const auto finished = worker::Run(
+        terminal, true,
+        [&](const worker::Report& report) {
+          if (report.outcome.empty()) {
+            const auto response = fixture.Report();
+            Running(response);
+            return ClientReply(response);
+          }
+          Require(report == terminal, "terminal retry changed identity or outcome");
+          ++n;
+          const auto records = fixture.Records(terminal_kind);
+          if (n == 1) {
+            switch (first) {
+              case First::kHeaderTimeout:
+              case First::kBodyTimeout: {
+                const auto response =
+                    ReceiveTimeout(fixture, first == First::kBodyTimeout, outcome);
+                Error(response, 408, "request", "request_timeout");
+                Require(fixture.Records(terminal_kind) == records,
+                        "partial terminal report reached Journal");
+                return ClientReply(response);
+              }
+              case First::kUnavailable:
+                return worker::Reply{503, R"({"error":{"code":"unknown"}})"};
+              case First::kInternal:
+                return worker::Reply{500, R"({"error":{"code":"unknown"}})"};
+              case First::kLostResponse:
+                Ack(fixture.Report(outcome), false);
+                return worker::Reply{};
+              case First::kPostReadFailed: {
+                fixture.worker_hooks.Arm(k_after_report, false);
+                Pending failed(fixture.worker_hooks, [&] { return fixture.Report(outcome); });
+                At(fixture.worker_hooks, k_after_report);
+                fixture.worker_hooks.Release(k_after_report);
+                const auto reply = failed.Take();
+                Error(reply, 500, "service", "internal");
+                Require(fixture.Records(terminal_kind) == 1,
+                        "post-commit read failure lost record");
+                DurablePrefix(fixture, replay.path());
+                return ClientReply(reply);
+              }
+            }
+          }
+          if (n == 2 || n == 4) {
+            if (second == Next::kRequestTimeout || n == 4) {
+              // Delayed receive interrupts a retry (after a lost answer or after a 202).
+              const auto response = ReceiveTimeout(fixture, n == 2, outcome);
+              Error(response, 408, "request", "request_timeout");
+              Require(fixture.Records(terminal_kind) == records,
+                      "retry timeout caused another record");
+              return ClientReply(response);
+            }
+            if (second == Next::kBusy) return worker::Reply{503, R"({"error":{"code":"busy"}})"};
+            return worker::Reply{408, R"({"error":{"code":"unknown"}})"};
+          }
+          if (n == 3 || n == 6) {
+            const auto response = fixture.Report(outcome);
+            Ack(response, false);
+            if (n == 6) fixture.Finalize(outcome == "failed" ? "failed" : "succeeded");
+            return ClientReply(response);
+          }
+          if (n == 5) return worker::Reply{503, R"({"error":{"code":"busy"}})"};
+          const auto response = fixture.Report(outcome);
+          Ack(response, true);
+          return ClientReply(response);
+        },
+        [] { return false; }, [] { return false; });
+    Require(
+        n == 7 && finished == worker::Finished::kAcknowledged &&
+            fixture.Records(terminal_kind) == 1,
+        "transient terminal retry did not end at acknowledgment with exactly one Worker record");
+    if (first == First::kPostReadFailed) {
+      const auto port = fixture.worker_port;
+      fixture.Stop();
+      Fixture restored(replay.path(), 4, port);
+      NoWriterChange(restored, [&] { Ack(restored.Report(outcome), false); });
+    }
+  }
+}
+
+void OutcomeRecordedThenAcknowledged() {
+  ClientRetries();
+  for (const auto outcome : {"completed", "failed"}) {
+    proc::Directory dir;
+    proc::Directory before_terminal;
+    proc::Directory after_terminal;
+    Fixture fixture(dir.path());
+    fixture.Prepare();
+    Running(fixture.Report());
+    Ack(fixture.Report(outcome), false);
+    NoWriterChange(fixture, [&] {
+      Ack(fixture.Report(outcome), false);
+      Ack(fixture.Report(outcome), false);
+    });
+    const auto state = std::string_view(outcome) == "failed" ? "failed" : "succeeded";
+    retired::Plan plan;
+    plan.Running(1)
+        .Add(retired::WorkerFact(1, state == std::string_view("failed") ? 2 : 1,
+                                 state == std::string_view("failed")))
+        .Finalize(1, state);
+    fixture.Apply(plan, 6, 9);
+    DurablePrefix(fixture, before_terminal.path());
+    const auto initial = fixture.writer->ack_authorization_count();
+    retired::Hold held(*fixture.writer, internal::WriterPhase::kAfterApply);
+    const auto terminal = SubmitHeld(fixture, retired::Terminal(1, state), held);
+    Require(core::IsTerminalState(fixture.Snapshot().state) &&
+                fixture.writer->ack_authorization_count() == initial,
+            "fixture did not stop between terminal install and ACK effect");
+    NoWriterChange(fixture, [&] { Ack(fixture.Report(outcome), false); });
+    DurablePrefix(fixture, after_terminal.path());
+    held.Release();
+    Completed(fixture, terminal);
+    Ack(fixture.Report(outcome), true);
+    const auto port = fixture.worker_port;
+    fixture.Stop();
+    for (const bool committed : {false, true}) {
+      Fixture restored(committed ? after_terminal.path() : before_terminal.path(), 4, port);
+      Require(restored.writer->ack_authorization_count() == 0,
+              "replay dispatched a post-sync acknowledgment effect");
+      NoWriterChange(restored, [&] { Ack(restored.Report(outcome), committed); });
+    }
+    TerminalTransients(outcome);
+  }
+  for (const bool latch : {false, true}) {
+    proc::Directory dir;
+    Fixture fixture(dir.path());
+    fixture.Prepare();
+    Running(fixture.Report());
+    fixture.worker_hooks.Arm(k_after_report);
+    Pending report(fixture.worker_hooks, [&] { return fixture.Report("completed"); });
+    At(fixture.worker_hooks, k_after_report);
+    fixture.Commit(retired::Exit(1));
+    fixture.Finalize();
+    if (latch) {
+      fixture.NextCommit(core::LogicalCommitResult::kDefiniteFailure);
+      Completed(fixture, retired::Submit(*fixture.writer, retired::Create(2)),
+                internal::Completion::Code::kServiceFailed);
+    }
+    fixture.worker_hooks.Release(k_after_report);
+    Error(report.Take(), 409, "worker", "process_exited");
+    Require(fixture.Records(core::EventType::kWorkerCompleted) == 1 &&
+                fixture.Snapshot().state == core::JobState::kSucceeded &&
+                fixture.writer->failed() == latch,
+            "exit or later latch replaced a report's successfully committed effect on outcome");
+  }
+}
+
+#endif

@@ -1,0 +1,473 @@
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <boost/asio/read.hpp>
+#include <boost/asio/read_until.hpp>
+#include <boost/hash2/sha2.hpp>
+#include <condition_variable>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <future>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <regex>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include "apps/sitometrond/composition.hpp"
+#include "job_orchestrator.hpp"
+#include "retirement_test_support.hpp"
+#include "sitometron/journal/replay.hpp"
+#include "sitometron/journal/segment_journal.hpp"
+#include "tests/support/process_control_test_support.hpp"
+#include "tests/support/worker_v1_test_client.hpp"
+
+namespace {
+namespace worker = sitometron::test::worker_v1;
+namespace proc = sitometron::test::process;
+namespace retired = sitometron::test::retirement;
+namespace daemon = sitometron::daemon;
+namespace journal = sitometron::journal;
+namespace core = sitometron::core;
+namespace internal = core::internal;
+namespace http = sitometron::http;
+using worker::Json;
+using worker::Tcp;
+
+void Require(bool condition, std::string message) {
+  if (!condition) throw std::runtime_error(std::move(message));
+}
+
+std::string Text(const std::filesystem::path& path) {
+  const auto utf8 = path.u8string();
+  return {utf8.begin(), utf8.end()};
+}
+Json ReadJson(const std::filesystem::path& path) {
+  std::ifstream input(path, std::ios::binary);
+  Require(static_cast<bool>(input), "cannot open " + Text(path));
+  return Json::parse(input);
+}
+
+Tcp::endpoint Local(std::uint16_t port) {
+  return {worker::asio::ip::make_address("127.0.0.1"), port};
+}
+
+struct Response {
+  int status = 0;
+  std::string version;
+  std::map<std::string, std::string, std::less<>> headers;
+  std::string body;
+};
+
+Response Decode(std::string_view bytes) {
+  Response response;
+  const auto split = bytes.find("\r\n\r\n");
+  if (split == std::string_view::npos) return response;
+  std::istringstream headers(std::string(bytes.substr(0, split)));
+  headers >> response.version >> response.status;
+  std::string line;
+  std::getline(headers, line);
+  while (std::getline(headers, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    const auto colon = line.find(':');
+    if (colon == std::string::npos) continue;
+    auto key = line.substr(0, colon);
+    std::ranges::transform(key, key.begin(), [](char c) {
+      return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
+    });
+    const auto begin = line.find_first_not_of(" \t", colon + 1);
+    response.headers.emplace(std::move(key), begin == std::string::npos ? "" : line.substr(begin));
+  }
+  response.body = bytes.substr(split + 4);
+  return response;
+}
+
+void Write(Tcp::socket& socket, std::string_view bytes) {
+  worker::asio::write(socket, worker::asio::buffer(bytes));
+}
+
+std::string ReadClose(Tcp::socket& socket) {
+  std::string bytes;
+  std::array<char, 4096> chunk{};
+  boost::system::error_code ec;
+  while (!ec) {
+    const auto count = socket.read_some(worker::asio::buffer(chunk), ec);
+    bytes.append(chunk.data(), count);
+  }
+  if (ec != worker::asio::error::eof && ec != worker::asio::error::connection_reset)
+    throw boost::system::system_error(ec);
+  return bytes;
+}
+
+Response Wire(Tcp::endpoint endpoint, std::string_view request) {
+  worker::asio::io_context context;
+  Tcp::socket socket(context);
+  socket.connect(endpoint);
+  Write(socket, request);
+  return Decode(ReadClose(socket));
+}
+
+bool Connects(Tcp::endpoint endpoint) {
+  worker::asio::io_context context;
+  Tcp::socket socket(context);
+  boost::system::error_code ec;
+  socket.connect(endpoint, ec);
+  return !ec;
+}
+
+std::string Path(std::string_view route, const core::Uuid& job = retired::Job(1)) {
+  return "/worker/v1/jobs/" + job.value + "/" + std::string(route);
+}
+std::string Body(std::string_view outcome = {}, unsigned worker_number = 1) {
+  Json body{{"worker_id", retired::Worker(worker_number).value}};
+  if (!outcome.empty()) body["outcome"] = outcome;
+  return body.dump();
+}
+std::string Request(std::string_view method, std::string_view path,
+                    std::optional<std::string> body = std::nullopt,
+                    std::string_view media = "application/json", std::string_view extra = {}) {
+  std::string req;
+  req.append(method).append(" ").append(path).append(" HTTP/1.1\r\nHost: localhost\r\n");
+  if (body) {
+    if (!media.empty()) req.append("Content-Type: ").append(media).append("\r\n");
+    req.append("Content-Length: ").append(std::to_string(body->size())).append("\r\n");
+  }
+  req.append(extra).append("Connection: close\r\n\r\n");
+  if (body) req.append(*body);
+  return req;
+}
+
+void Status(const Response& response, int expected, std::string_view what) {
+  Require(response.status == expected, std::string(what) + ": expected HTTP " +
+                                           std::to_string(expected) + ", got " +
+                                           std::to_string(response.status));
+  Require(response.version == "HTTP/1.1", "expected HTTP/1.1 response");
+}
+void Error(const Response& response, int expected, std::string_view domain, std::string_view code) {
+  Status(response, expected, code);
+  const auto value = Json::parse(response.body);
+  const auto& error = value.at("error");
+  Require(response.headers.at("content-type") == "application/json" && value.size() == 1 &&
+              error.size() == 4 && error.at("domain") == domain && error.at("code") == code &&
+              error.at("message").is_string() && error.at("details") == Json::object(),
+          "wrong envelope for " + std::string(code) + ": " + response.body);
+}
+void Running(const Response& response) {
+  Status(response, 204, "running report");
+  Require(response.body.empty(), "204 carried a body");
+}
+void Ack(const Response& response, bool authorized) {
+  Status(response, authorized ? 200 : 202, "terminal report");
+  Require(response.headers.at("content-type") == "application/json" &&
+              Json::parse(response.body) == Json{{"acknowledged", authorized}},
+          "terminal report acknowledgment body differed");
+}
+
+// The adapter supplies test-only observation points, never a replacement route or backend. A
+// false hook result is used only at injection points (snapshot read failure / timer expiry).
+class Hooks final {
+ public:
+  using Function = bool (*)(void*, std::string_view);
+  static bool Visit(void* ctx, std::string_view point) {
+    return static_cast<Hooks*>(ctx)->OnPoint(point);
+  }
+  void Arm(std::string_view point, bool result = true) {
+    std::lock_guard lock(mutex_);
+    slots_[std::string(point)] = Slot{false, false, result};
+    finished_ = false;
+  }
+  bool Wait(std::string_view point) {
+    std::unique_lock lock(mutex_);
+    auto& slot = slots_.at(std::string(point));
+    changed_.wait(lock, [&] { return slot.entered || finished_; });
+    return slot.entered;
+  }
+  void Release(std::string_view point) {
+    std::lock_guard lock(mutex_);
+    slots_.at(std::string(point)).release = true;
+    changed_.notify_all();
+  }
+  void ReleaseAll() {
+    std::lock_guard lock(mutex_);
+    for (auto& [name, slot] : slots_) slot.release = true;
+    changed_.notify_all();
+  }
+  void Finished() {
+    std::lock_guard lock(mutex_);
+    finished_ = true;
+    changed_.notify_all();
+  }
+
+ private:
+  struct Slot {
+    bool entered;
+    bool release;
+    bool result;
+  };
+  bool OnPoint(std::string_view point) {
+    std::unique_lock lock(mutex_);
+    const auto it = slots_.find(point);
+    if (it == slots_.end() || it->second.entered) return true;
+    auto& slot = it->second;
+    slot.entered = true;
+    changed_.notify_all();
+    changed_.wait(lock, [&] { return slot.release; });
+    return slot.result;
+  }
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  std::map<std::string, Slot, std::less<>> slots_;
+  bool finished_ = false;
+};
+
+class Pending final {
+ public:
+  Pending(Hooks& hooks, std::function<Response()> call, std::function<void()> on_unwind = {})
+      : hooks_(hooks),
+        on_unwind_(std::move(on_unwind)),
+        future_(std::async(std::launch::async, [&, call = std::move(call)] {
+          try {
+            auto result = call();
+            hooks.Finished();
+            return result;
+          } catch (...) {
+            hooks.Finished();
+            throw;
+          }
+        })) {}
+  ~Pending() {
+    if (future_.valid()) {
+      hooks_.ReleaseAll();
+      if (on_unwind_) on_unwind_();
+      future_.wait();
+    }
+  }
+  Response Take() { return future_.get(); }
+
+ private:
+  Hooks& hooks_;
+  std::function<void()> on_unwind_;
+  std::future<Response> future_;
+};
+
+// Fixture wiring once Worker support is present. ADL keeps the tests buildable before the
+// production factory exists. The RED path sends the very same requests through the only current
+// listener (External REST), so missing Worker behavior fails at the wire assertion, not at link.
+template <typename Config>
+std::pair<std::shared_ptr<void>, std::uint16_t> StartWorker(const Config& options,
+                                                            internal::JobOrchestrator& writer,
+                                                            http::Backend& rest, Hooks& hooks) {
+  std::string error;
+  if constexpr (requires {
+                  StartWorkerListenerForTest(options, writer, &hooks, &Hooks::Visit, error);
+                }) {
+    auto listener = StartWorkerListenerForTest(options, writer, &hooks, &Hooks::Visit, error);
+    Require(static_cast<bool>(listener), "Worker listener did not start: " + error);
+    const auto port = listener->port();
+    return {std::shared_ptr<void>(std::move(listener)), port};
+  } else {
+    auto server = std::make_shared<http::Server>(options.http, rest);
+    Require(server->Start(error), "baseline REST listener did not start: " + error);
+    return {server, server->port()};
+  }
+}
+
+class Effects final : public core::ApplicationRunnerPort, public core::SessionRetainerPort {
+ public:
+  void HandoffLaunch(core::ApplicationLaunchRequest&&) noexcept override {}
+  void HandoffCooperativeStop(core::ApplicationStopRequest&&) noexcept override {}
+  void HandoffForcedStop(core::ApplicationStopRequest&&) noexcept override {}
+  void HandoffRetainSameIdentity(core::SessionRetainRequest&&) noexcept override {}
+};
+
+class Journal final : public core::JobJournalPort {
+ public:
+  explicit Journal(const std::string& path) : disk_(journal::SystemFileSystem()) {
+    const auto opened = disk_.Open(path);
+    Require(opened.ok, "fixture Journal open failed: " + opened.detail);
+  }
+  core::LogicalCommitResult Commit(const core::LogicalJobEvent& event) noexcept override {
+    const auto next = next_.exchange(core::LogicalCommitResult::kCommitted);
+    if (next == core::LogicalCommitResult::kDefiniteFailure) return next;
+    const auto committed = disk_.Commit(event);
+    if (committed != core::LogicalCommitResult::kCommitted) return committed;
+    std::lock_guard lock(mutex_);
+    records_.push_back(event);
+    return next;
+  }
+  void Next(core::LogicalCommitResult result) { next_.store(result); }
+  std::vector<core::LogicalJobEvent> Records() const {
+    std::lock_guard lock(mutex_);
+    return records_;
+  }
+
+ private:
+  journal::SegmentJournal disk_;
+  std::atomic<core::LogicalCommitResult> next_{core::LogicalCommitResult::kCommitted};
+  mutable std::mutex mutex_;
+  std::vector<core::LogicalJobEvent> records_;
+};
+
+class Fixture final {
+ public:
+  Fixture(const std::filesystem::path& directory, std::size_t capacity = 4, std::uint16_t port = 0,
+          bool with_worker = true, std::size_t normal = 4) {
+    std::filesystem::create_directories(directory);
+    const auto path = Text(directory);
+    const auto replay =
+        journal::ReplayJournal(journal::SystemFileSystem(), path, journal::ReplayOptions{capacity});
+    Require(replay.status == journal::ReplayStatus::kReplayed,
+            "fixture could not replay its Journal: " + replay.detail);
+    journal_ = std::make_unique<Journal>(path);
+    internal::Config config;
+    config.max_jobs = capacity;
+    config.normal_capacity = normal;
+    config.trace_capacity = 1024;
+    config.completion_capacity = 128;
+    config.handoff_capacity = 4;
+    config.ack_capacity = 8;
+    config.callback_registration_capacity = 17;
+    config.hold_supervisor_for_test = true;
+    config.initial_journal_sequence = replay.next_sequence;
+    config.replayed_jobs = replay.jobs;
+    config.replayed_created_sequences = replay.created_sequences;
+    config.unresolved_jobs = replay.unresolved;
+    config.ports = {&clock_, journal_.get(), &effects_, &effects_, &identity_};
+    writer = std::make_unique<internal::JobOrchestrator>(config);
+    rest = daemon::MakeJobBackend(*writer, capacity, replay.jobs, std::vector<std::string>{"app"});
+    options.http.listen_port = port;
+    if (with_worker) {
+      auto [owner, bound_port] = StartWorker(options, *writer, *rest, worker_hooks);
+      listener_ = std::move(owner);
+      worker_port = bound_port;
+    }
+  }
+  ~Fixture() { Stop(); }
+  void Stop() {
+    worker_hooks.ReleaseAll();
+    listener_.reset();
+    rest.reset();
+    writer.reset();
+    journal_.reset();
+  }
+  Response Exchange(std::string_view request) { return Wire(Local(worker_port), request); }
+  Response Report(std::string_view outcome = {}, unsigned job = 1, unsigned worker_number = 1) {
+    return Exchange(Request("POST",
+                            Path(outcome.empty() ? "running" : "outcome", retired::Job(job)),
+                            Body(outcome, worker_number)));
+  }
+  template <typename Input>
+  void Commit(const Input& input) {
+    Require(retired::Success(*writer, retired::Submit(*writer, input)),
+            "fixture input did not commit");
+  }
+  void Apply(const retired::Plan& plan, std::size_t from = 0,
+             std::optional<std::size_t> end = std::nullopt) {
+    for (auto i = from; i < end.value_or(plan.inputs.size()); ++i) Commit(plan.inputs.at(i));
+  }
+  void Prepare(bool observed = true, bool failed = false, unsigned job = 1) {
+    retired::Plan plan;
+    plan.Running(job, failed);
+    Apply(plan, 0, !observed ? 3 : 4);
+  }
+  void Observe(unsigned job = 1) {
+    retired::Plan plan;
+    plan.Running(job);
+    Commit(plan.inputs.at(3));
+  }
+  void Finalize(std::string outcome = "succeeded", unsigned job = 1) {
+    const auto data = Json{{"session_id", retired::Job(job).value}}.dump();
+    Commit(retired::Event(job, "session_retain_requested", data));
+    Commit(retired::Event(job, "session_retained", data));
+    Commit(retired::Event(job, "finalization_completed"));
+    Commit(retired::Terminal(job, outcome));
+  }
+  void Close(std::string outcome = "failed", unsigned job = 1) {
+    Commit(retired::Exit(job));
+    Finalize(std::move(outcome), job);
+    Commit(retired::Release(job));
+    Commit(retired::Cleanup(job));
+  }
+  core::Snapshot Snapshot(unsigned job = 1) const {
+    return writer->SnapshotFor(retired::Job(job)).value();
+  }
+  std::size_t Records(core::EventType type) const {
+    const auto records = journal_->Records();
+    return static_cast<std::size_t>(
+        std::ranges::count(records, type, &core::LogicalJobEvent::event_type));
+  }
+  auto Counts() const {
+    return std::array{writer->CopyIngressSequences().size(), writer->writer_turn_count(),
+                      journal_->Records().size(), writer->admission_attempt_count()};
+  }
+  void NextCommit(core::LogicalCommitResult result) { journal_->Next(result); }
+  std::vector<core::LogicalJobEvent> RecordList() const { return journal_->Records(); }
+
+  daemon::StartupConfig options;
+  Hooks worker_hooks;
+  std::uint16_t worker_port = 0;
+  std::unique_ptr<internal::JobOrchestrator> writer;
+  std::unique_ptr<http::Backend> rest;
+
+ private:
+  sitometron::test::FakeClock clock_{{{"2026-11-28T00:00:00Z"}, {0}}};
+  Effects effects_;
+  sitometron::test::FakeIdentitySource identity_{retired::Jobs(), retired::Workers(),
+                                                 retired::Launches()};
+  std::unique_ptr<Journal> journal_;
+  std::shared_ptr<void> listener_;
+};
+
+// Scenario fragments use this translation unit's private fixtures and helpers.
+// clang-format off
+#include "tests/support/worker_v1_composition_checks.hpp"
+#include "tests/support/worker_v1_wire_checks.hpp"
+#include "tests/support/worker_v1_lifecycle_checks.hpp"
+#include "tests/support/worker_v1_concurrency_checks.hpp"
+#include "tests/support/worker_v1_retry_checks.hpp"
+// clang-format on
+
+constexpr std::pair<std::string_view, void (*)()> k_checks[] = {
+    {"worker_v1_listener_loopback_only", ListenerLoopbackOnly},
+    {"worker_v1_endpoint_in_environment", EndpointInEnvironment},
+    {"worker_v1_running_after_launch_observed", RunningAfterLaunchObserved},
+    {"worker_v1_outcome_recorded_then_acknowledged", OutcomeRecordedThenAcknowledged},
+    {"worker_v1_repetition_answered_from_binding", RepetitionAnsweredFromBinding},
+    {"worker_v1_conflicting_report_refused", ConflictingReportRefused},
+    {"worker_v1_identity_mismatch_refused", IdentityMismatchRefused},
+    {"worker_v1_report_after_exit_refused", ReportAfterExitRefused},
+    {"worker_v1_job_not_resident", JobNotResident},
+    {"worker_v1_not_ready_and_busy", NotReadyAndBusy},
+    {"worker_v1_listener_has_its_own_thread", ListenerHasItsOwnThread},
+    {"worker_v1_request_rules", RequestRules},
+    {"worker_v1_error_envelope_and_codes", ErrorEnvelopeAndCodes},
+    {"worker_v1_openapi_contract", OpenApiContract},
+    {"rest_v1_worker_job_succeeds", WorkerJobSucceeds},
+};
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc != 2) return 2;
+  for (const auto& [name, check] : k_checks) {
+    if (name != argv[1]) continue;
+    try {
+      check();
+      return 0;
+    } catch (const std::exception& error) {
+      std::cerr << name << ": " << error.what() << '\n';
+      return 1;
+    }
+  }
+  return 2;
+}
