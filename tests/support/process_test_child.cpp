@@ -111,9 +111,11 @@ int RunChild(const std::vector<std::string>& arguments) {
       bool stop_after_send = false;
       worker::ExpireAt expired;
       if (fixture_drives_deadlines) {
+        // A nonempty callback replaces the standalone timer for every fixture attempt.
+        // The success and failure fixtures expect complete replies, so don't expire them.
         expired = [&](worker::Wait point) {
-          // A fixture-only cooperative stop after the request was written, before reading any
-          // answer. The original request can still be checked by the daemon after we exit.
+          // The send-and-stop fixture expires at its cooperative stop after the request was
+          // written, before reading any answer. The daemon still checks the original request.
           stop_after_send = mode == "worker-send-and-stop" && point == worker::Wait::kFirstHeader;
           return stop_after_send;
         };

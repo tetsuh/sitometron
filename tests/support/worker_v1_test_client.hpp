@@ -118,9 +118,9 @@ class ReplyParser final : public http::basic_parser<false> {
 };
 
 enum class Wait { kFirstHeader, kHeaderAfterInterim, kBody };
-// Fixtures decide synthetic expiry at a read boundary; the watchdog also bounds broken fixtures
-// and never decides their expected ordering.
+// A supplied callback is the only deadline source for that fixture attempt. CTest bounds hangs.
 using ExpireAt = std::function<bool(Wait)>;
+enum class Upload { kKeepOpen, kHalfClose };
 inline constexpr auto k_attempt_deadline = std::chrono::seconds(5);
 
 inline void EndAttempt(Tcp::socket& socket) {
@@ -131,13 +131,20 @@ inline void EndAttempt(Tcp::socket& socket) {
 }
 
 inline asio::awaitable<Reply> ExchangeOnce(Tcp::socket& socket, const Endpoint& endpoint,
-                                           std::string_view request, const ExpireAt& expire) {
+                                           std::string_view request, const ExpireAt& expire,
+                                           Upload upload) {
   boost::system::error_code ec;
   const auto token = asio::redirect_error(asio::use_awaitable, ec);
   co_await socket.async_connect(endpoint.socket, token);
   if (ec) co_return Reply{};
   (void)co_await asio::async_write(socket, asio::buffer(request.data(), request.size()), token);
   if (ec) co_return Reply{};
+  if (upload == Upload::kHalfClose) {
+    // The scripted peer can distinguish a short request from a delayed packet at the
+    // upload boundary, without a clock or closing the client's receive side.
+    ec = socket.shutdown(Tcp::socket::shutdown_send, ec);
+    if (ec) co_return Reply{};
+  }
   const auto maybe_expire = [&](Wait point) {
     if (expire && expire(point))
       asio::post(socket.get_executor(), [&socket] { EndAttempt(socket); });
@@ -162,23 +169,30 @@ inline asio::awaitable<Reply> ExchangeOnce(Tcp::socket& socket, const Endpoint& 
   }
 }
 
-inline Reply Exchange(const Endpoint& endpoint, const Report& report, const ExpireAt& expire = {}) {
+inline Reply ExchangeBytes(const Endpoint& endpoint, std::string_view request,
+                           const ExpireAt& expire, Upload upload) {
   asio::io_context io;
   Tcp::socket socket(io);
-  const std::string request = report.Request(endpoint.authority);
-  asio::steady_timer timer(io, k_attempt_deadline);
-  timer.async_wait([&](const boost::system::error_code& ec) {
-    if (!ec) EndAttempt(socket);
-  });
+  std::optional<asio::steady_timer> timer;
+  if (!expire) {
+    timer.emplace(io, k_attempt_deadline);
+    timer->async_wait([&](const boost::system::error_code& ec) {
+      if (!ec) EndAttempt(socket);
+    });
+  }
   Reply answer;
-  asio::co_spawn(io, ExchangeOnce(socket, endpoint, request, expire),
+  asio::co_spawn(io, ExchangeOnce(socket, endpoint, request, expire, upload),
                  [&](std::exception_ptr error, Reply reply) {
-                   (void)timer.cancel();
+                   if (timer) (void)timer->cancel();
                    if (error) std::rethrow_exception(error);
                    answer = std::move(reply);
                  });
   io.run();
   return answer;
+}
+
+inline Reply Exchange(const Endpoint& endpoint, const Report& report, const ExpireAt& expire = {}) {
+  return ExchangeBytes(endpoint, report.Request(endpoint.authority), expire, Upload::kKeepOpen);
 }
 
 inline bool ConsumeAckDigits(std::string_view& text) {

@@ -29,10 +29,14 @@ worker::asio::awaitable<std::string> ScriptPeer(Tcp::acceptor& acceptor, Tcp::so
   std::size_t consumed = 0;
   std::array<char, 4096> bytes{};
   while (!parser.is_done()) {
-    const auto count =
-        co_await socket.async_read_some(worker::asio::buffer(bytes), worker::asio::use_awaitable);
-    received.append(bytes.data(), count);
     boost::system::error_code error;
+    const auto count = co_await socket.async_read_some(
+        worker::asio::buffer(bytes),
+        worker::asio::redirect_error(worker::asio::use_awaitable, error));
+    Require(error != worker::asio::error::eof,
+            "scripted Worker upload ended before a complete request frame");
+    if (error) throw boost::system::system_error(error, "reading scripted Worker request");
+    received.append(bytes.data(), count);
     consumed += parser.put(
         worker::asio::buffer(received.data() + consumed, received.size() - consumed), error);
     if (error && error != worker::http::error::need_more)
@@ -44,6 +48,63 @@ worker::asio::awaitable<std::string> ScriptPeer(Tcp::acceptor& acceptor, Tcp::so
                                              worker::asio::use_awaitable);
   }
   co_return received;
+}
+
+std::string RunScriptPeer(worker::asio::io_context& context, Tcp::acceptor& acceptor,
+                          Tcp::socket& socket, std::string_view response) {
+  std::string received;
+  std::exception_ptr failure;
+  worker::asio::co_spawn(context, ScriptPeer(acceptor, socket, response),
+                         [&](std::exception_ptr error, std::string request) {
+                           failure = std::move(error);
+                           received = std::move(request);
+                         });
+  context.run();
+  if (failure) std::rethrow_exception(failure);
+  return received;
+}
+
+struct SignalOnExit {
+  std::latch& signal;
+  ~SignalOnExit() { signal.count_down(); }
+};
+
+void IncompleteClientRequest() {
+  worker::asio::io_context context;
+  Tcp::acceptor acceptor(context, Local(0));
+  Tcp::socket socket(context);
+  const auto endpoint =
+      worker::ParseEndpoint("http://127.0.0.1:" + std::to_string(acceptor.local_endpoint().port()));
+  auto truncated =
+      worker::Report{retired::Job(1).value, retired::Worker(1).value, "completed"}.Request(
+          endpoint.authority);
+  truncated.pop_back();  // Content-Length still advertises the missing last byte.
+  std::latch frame_checked(1);
+  auto peer = std::async(std::launch::async, [&] {
+    const SignalOnExit on_exit{frame_checked};
+    return RunScriptPeer(context, acceptor, socket, "");
+  });
+  bool expired = false;
+  const auto reply = worker::ExchangeBytes(
+      endpoint, truncated,
+      [&](worker::Wait point) {
+        if (point != worker::Wait::kFirstHeader) return false;
+        // Keep the socket open until the peer has diagnosed the short upload. End
+        // the receive side by the same controlled expiry as in the silent-peer vector.
+        frame_checked.wait();
+        expired = true;
+        return true;
+      },
+      worker::Upload::kHalfClose);
+  bool incomplete = false;
+  try {
+    (void)peer.get();
+  } catch (const std::runtime_error& error) {
+    incomplete = std::string_view(error.what()) ==
+                 "scripted Worker upload ended before a complete request frame";
+  }
+  Require(incomplete && expired && reply.status == 0,
+          "a short request must fail locally at the scripted upload/expiry boundary");
 }
 
 void ClientScript(const std::vector<ClientStep>& steps, worker::Finished wanted,
@@ -67,26 +128,7 @@ void ClientScript(const std::vector<ClientStep>& steps, worker::Finished wanted,
         auto peer = std::async(std::launch::async, [&] {
           context.restart();
           Tcp::socket socket(context);
-          worker::asio::steady_timer fallback(context, worker::k_attempt_deadline);
-          bool expired = false;
-          fallback.async_wait([&](const boost::system::error_code& error) {
-            if (error) return;
-            expired = true;
-            worker::EndAttempt(socket);
-            boost::system::error_code ignored;
-            ignored = acceptor.close(ignored);
-          });
-          std::string received;
-          std::exception_ptr failure;
-          worker::asio::co_spawn(context, ScriptPeer(acceptor, socket, step.bytes),
-                                 [&](std::exception_ptr error, std::string request) {
-                                   (void)fallback.cancel();
-                                   failure = std::move(error);
-                                   received = std::move(request);
-                                 });
-          context.run();
-          Require(!expired, "scripted Worker request did not complete before the peer deadline");
-          if (failure) std::rethrow_exception(failure);
+          auto received = RunScriptPeer(context, acceptor, socket, step.bytes);
           // Keep the incomplete response open through the attempt, independent of the socket
           // error the peer would see when the client aborts a read.
           if (step.expire) attempt_finished.wait();
@@ -94,16 +136,15 @@ void ClientScript(const std::vector<ClientStep>& steps, worker::Finished wanted,
         });
         bool expiry_called = false;
         const auto reply = [&] {
-          struct FinishAttempt {
-            std::latch& finished;
-            ~FinishAttempt() { finished.count_down(); }
-          };
-          const FinishAttempt on_exit{attempt_finished};
-          return worker::Exchange(endpoint, report, [&](worker::Wait point) {
-            if (step.expire != point) return false;
-            expiry_called = true;
-            return true;
-          });
+          const SignalOnExit on_exit{attempt_finished};
+          return worker::ExchangeBytes(
+              endpoint, report.Request(endpoint.authority),
+              [&](worker::Wait point) {
+                if (step.expire != point) return false;
+                expiry_called = true;
+                return true;
+              },
+              worker::Upload::kHalfClose);
         }();
         Require(peer.get() == expected,
                 "the test Worker did not resend the identical request bytes");
@@ -183,6 +224,7 @@ void ClientResponseSizes() {
 void ClientRetries() {
   const auto pending = ClientStep{ReplyBytes(202, R"({"acknowledged":false})"), {}, 202};
   const auto ack = ClientStep{ReplyBytes(200, R"({"acknowledged":true,"extension":1})"), {}, 200};
+  IncompleteClientRequest();
   ClientAckExtensions(ack);
   ClientResponseSizes();
   const auto no_ack = [](std::string_view value) {
