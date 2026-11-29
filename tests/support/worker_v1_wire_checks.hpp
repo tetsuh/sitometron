@@ -266,8 +266,13 @@ Json WorkerPathParameter(const Json& root, const Json& path, const Json& operati
   const auto job = effective.find({"path", "job_id"});
   Require(effective.size() == 1 && job != effective.end(),
           "Worker route requires precisely one effective job_id path parameter");
-  Require(job->second.at("required") == true, "Worker path parameter must be required");
-  return job->second.at("schema");
+  const auto& parameter = job->second;
+  Require(parameter.at("required") == true, "Worker path parameter must be required");
+  // OpenAPI defaults a path parameter to simple, with explode false for that style.
+  Require(parameter.value("style", Json("simple")) == "simple" &&
+              parameter.value("explode", Json(false)) == false,
+          "Worker job_id must use simple serialization with explode false");
+  return parameter.at("schema");
 }
 
 // Test-only evaluator for the validation vocabulary of this document. Fail closed if a new
@@ -522,6 +527,10 @@ void OpenApiContract() {
   for (const bool terminal : {false, true}) {
     const auto& item = paths.at(terminal ? "/worker/v1/jobs/{job_id}/outcome"
                                          : "/worker/v1/jobs/{job_id}/running");
+    // Require inline Path Items so the method and effective-parameter checks cannot
+    // miss fields supplied by a reference. Schema Object references remain supported.
+    Require(item.is_object() && !item.contains("$ref"),
+            "Worker Path Item references are not supported");
     for (const auto forbidden : {"get", "put", "head", "delete", "patch", "options", "trace"})
       Require(!item.contains(forbidden),
               "non-POST method must not be published for a Worker route");
