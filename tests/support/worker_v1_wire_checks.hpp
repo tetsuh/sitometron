@@ -332,6 +332,48 @@ WorkerSchemaLayers WorkerFieldLayers(const Json& root, const WorkerSchemaLayers&
   return result;
 }
 
+// Every request constraint is declared here, independent of the schema and of the instances
+// below. Only a local $ref and a description may accompany the expected validation keywords.
+// Check effective keywords across all layers, including each use-site and property schema.
+void CheckRequestLanguage(const Json& root, const WorkerSchemaLayers& layers, const Json& expected,
+                          const std::string& label) {
+  std::set<std::string> seen;
+  for (const auto* layer : layers) {
+    if (*layer == true) continue;
+    Require(layer->is_object(), label + " has a non-object constraint layer");
+    for (const auto& entry : layer->items()) {
+      const auto& key = entry.key();
+      if (key == "$ref" || key == "description") continue;
+      Require(expected.contains(key), label + " has unexpected validation keyword " + key);
+      const auto& value = entry.value();
+      const auto& wanted = expected.at(key);
+      if (key == "properties") {
+        for (const auto& property : ObjectKeys(value)) {
+          Require(wanted.contains(property), label + " declares unexpected property " + property);
+        }
+      } else {
+        const bool same = key == "required" || key == "enum" ? Strings(value) == Strings(wanted)
+                                                             : value == wanted;
+        Require(same, label + " has incorrect " + key);
+      }
+      seen.insert(key);
+    }
+    if (layer->contains("additionalProperties")) {
+      // Closure applies to this layer's properties, not to the union through $ref.
+      Require(layer->contains("properties") &&
+                  ObjectKeys(layer->at("properties")) == ObjectKeys(expected.at("properties")),
+              label + " closes an incorrect local property set");
+    }
+  }
+  Require(seen == ObjectKeys(expected), label + " is missing validation keywords");
+  if (!expected.contains("properties")) return;
+  for (const auto& property : expected.at("properties").items()) {
+    const auto& name = property.key();
+    CheckRequestLanguage(root, WorkerFieldLayers(root, layers, name), property.value(),
+                         label + "." + name);
+  }
+}
+
 bool WorkerUnrestricted(const Json& root, const Json& schema) {
   for (const auto* layer : WorkerLayers(root, schema)) {
     if (*layer == true) continue;
@@ -437,8 +479,20 @@ void OpenApiContract() {
       {"503", "service/not_ready"},
       {"503", "service/busy"}};
   const std::regex error_label(R"(\b[a-z][a-z0-9_]*/[a-z][a-z0-9_]*\b)");
-  const Json v7 = "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
-  const Json v4 = "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
+  const Json job_language{
+      {"type", "string"},
+      {"pattern", "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}};
+  const Json worker_language{
+      {"type", "string"},
+      {"pattern", "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}};
+  const Json running_language{{"type", "object"},
+                              {"additionalProperties", false},
+                              {"required", Json::array({"worker_id"})},
+                              {"properties", {{"worker_id", worker_language}}}};
+  auto outcome_language = running_language;
+  outcome_language["required"].push_back("outcome");
+  outcome_language["properties"]["outcome"] = {{"type", "string"},
+                                               {"enum", Json::array({"completed", "failed"})}};
   for (const bool terminal : {false, true}) {
     const auto& item = paths.at(terminal ? "/worker/v1/jobs/{job_id}/outcome"
                                          : "/worker/v1/jobs/{job_id}/running");
@@ -447,48 +501,34 @@ void OpenApiContract() {
               "non-POST method must not be published for a Worker route");
     const auto& operation = item.at("post");
     const auto path_ref = WorkerPathParameter(doc, item, operation);
-    const auto path_schema = Deref(doc, path_ref);
-    Require(path_schema.at("type") == "string" && path_schema.at("pattern") == v7,
-            "Worker job_id pattern must pin canonical lowercase UUIDv7");
+    CheckRequestLanguage(doc, WorkerLayers(doc, path_ref), job_language, "job_id");
     CheckWorkerInstances(doc, path_ref,
-                         {{retired::Job(1).value},
+                         {{retired::Job(1).value, retired::Job(2).value},
                           {retired::Worker(1).value, "01890F3E-7b00-7abc-8abc-000000000001",
                            "01890f3e-7b00-7abc-7abc-000000000001", 7}},
                          "job_id");
     const auto request = Deref(doc, operation.at("requestBody"));
     Require(request.at("required") == true, "Worker request must have a body");
     const auto request_ref = JsonContentSchema(request);
-    const auto schema = Deref(doc, request_ref);
-    const auto fields = terminal ? std::set<std::string>{"worker_id", "outcome"}
-                                 : std::set<std::string>{"worker_id"};
-    Require(schema.at("type") == "object" && schema.at("additionalProperties") == false &&
-                Strings(schema.at("required")) == fields &&
-                schema.at("properties").size() == fields.size(),
-            "wrong closed Worker request fields");
-    const auto worker_ref = schema.at("properties").at("worker_id");
-    const auto worker_id = Deref(doc, worker_ref);
-    Require(worker_id.at("type") == "string" && worker_id.at("pattern") == v4,
-            "worker_id pattern must pin canonical lowercase UUIDv4");
-    CheckWorkerInstances(doc, worker_ref,
-                         {{retired::Worker(1).value},
-                          {retired::Job(1).value, "550E8400-e29b-41d4-a716-000000000001",
-                           "550e8400-e29b-41d4-7716-000000000001", 4}},
-                         "worker_id");
-    const auto body = Json::parse(Body(terminal ? "completed" : ""));
-    auto bad_worker = body;
-    bad_worker["worker_id"] = retired::Job(1).value;
-    auto typed_worker = body;
-    typed_worker["worker_id"] = 1;
+    const auto* const request_label = terminal ? "outcome request" : "running request";
+    CheckRequestLanguage(doc, WorkerLayers(doc, request_ref),
+                         terminal ? outcome_language : running_language, request_label);
+    const auto outcome = terminal ? "completed" : "";
+    const auto body = Json::parse(Body(outcome));
     auto extra = body;
     extra["extension"] = true;
-    WorkerSchemaVectors bodies{{body},
-                               {Json::array(), Json::object(), bad_worker, typed_worker, extra}};
+    WorkerSchemaVectors bodies{{body, Json::parse(Body(outcome, 2))},
+                               {Json::array(), Json::object(), extra}};
+    for (const Json& invalid_worker :
+         {Json(retired::Job(1).value), Json("550E8400-e29b-41d4-a716-000000000001"),
+          Json("550e8400-e29b-41d4-7716-000000000001"), Json(4)}) {
+      auto bad_worker = body;
+      bad_worker["worker_id"] = invalid_worker;
+      bodies.invalid.push_back(std::move(bad_worker));
+    }
     if (terminal) {
-      const auto outcome = Deref(doc, schema.at("properties").at("outcome"));
-      Require(outcome.at("type") == "string" &&
-                  Strings(outcome.at("enum")) == std::set<std::string>{"completed", "failed"},
-              "wrong outcome vocabulary");
       bodies.valid.push_back(Json::parse(Body("failed")));
+      bodies.valid.push_back(Json::parse(Body("failed", 2)));
       bodies.invalid.push_back(Json::parse(Body("succeeded")));
       bodies.invalid.push_back(Json::parse(Body()));
       auto wrong_outcome_type = body;
@@ -497,8 +537,7 @@ void OpenApiContract() {
     } else {
       bodies.invalid.push_back(Json::parse(Body("failed")));
     }
-    CheckWorkerInstances(doc, request_ref, bodies,
-                         terminal ? "outcome request" : "running request");
+    CheckWorkerInstances(doc, request_ref, bodies, request_label);
     const auto& answers = operation.at("responses");
     std::set<std::string> statuses =
         terminal ? std::set<std::string>{"200", "202"} : std::set<std::string>{"204"};
