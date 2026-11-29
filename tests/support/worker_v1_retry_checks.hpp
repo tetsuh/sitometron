@@ -147,10 +147,40 @@ void ClientAckExtensions(const ClientStep& ack) {
   Require(failures.empty(), "scripted ACK extension/BOM cases failed:" + failures);
 }
 
+void ClientResponseSizes() {
+  const auto ack = R"({"acknowledged":true})";
+  auto extended_header = ReplyBytes(200, ack);
+  extended_header.insert(extended_header.find("\r\n") + 2,
+                         "X-Extension: " + std::string(8192, 'x') + "\r\n");
+  const std::string extension(8U * 1024 * 1024, 'x');
+  const auto extended_ack =
+      std::string(R"({"acknowledged":true,"extension":")") + extension + "\"}";
+  const auto extended_error =
+      std::string(
+          R"({"error":{"domain":"job","code":"job_not_found","message":"Missing job","details":{}},"extension":")") +
+      extension + "\"}";
+  std::string failures;
+  const auto check = [&](std::string_view label, const ClientStep& step, worker::Finished wanted) {
+    try {
+      ClientScript({step}, wanted, 1);
+    } catch (const std::exception& error) {
+      failures += "\n  " + std::string(label) + ": " + error.what();
+    }
+  };
+  check("8192-byte extension header hid 200 ACK", {std::move(extended_header), {}, 200},
+        worker::Finished::kAcknowledged);
+  check("body over 8 MiB hid 200 ACK", {ReplyBytes(200, extended_ack), {}, 200},
+        worker::Finished::kAcknowledged);
+  check("body over 8 MiB hid final 404", {ReplyBytes(404, extended_error), {}, 404},
+        worker::Finished::kFinalRefusal);
+  Require(failures.empty(), "scripted Worker response size cases failed:" + failures);
+}
+
 void ClientRetries() {
   const auto pending = ClientStep{ReplyBytes(202, R"({"acknowledged":false})"), {}, 202};
   const auto ack = ClientStep{ReplyBytes(200, R"({"acknowledged":true,"extension":1})"), {}, 200};
   ClientAckExtensions(ack);
+  ClientResponseSizes();
   const auto no_ack = [](std::string_view value) {
     return ClientStep{ReplyBytes(200, value), {}, 200};
   };

@@ -108,6 +108,33 @@ void ListenerLoopbackOnly() {
   refuses(daemon::ParseStartupOptions({"--journal", path, "--listen", "[::1]:36000",
                                        "--worker-listen", "[0:0:0:0:0:0:0:1]:36000"}));
 
+  std::string scope_failures;
+  for (const auto scope : {"[::1%]:0", "[::1%%1]:0", "[::1%1!]:0", "[::1%18446744073709551616]:0",
+                           "[::1%smt_noif_148]:0"}) {
+    const auto parsed = configure({"--worker-listen", scope});
+    Require(parsed.ok, "scope refusal must use the startup error path, not the option parser");
+    daemon::Phase1Composition scoped(parsed.config);
+    std::string error;
+    const bool accepted = scoped.Start(error);
+    if (accepted || scoped.listen_port() != 0 || WorkerPort(scoped) != 0 ||
+        error != "worker listen address is malformed") {
+      scope_failures += "\n  " + std::string(scope) +
+                        (accepted ? ": malformed scope opened a Worker listener"
+                                  : ": wrong malformed scope startup error: " + error);
+    }
+    scoped.Stop();
+  }
+  Require(scope_failures.empty(), "malformed Worker scope cases failed:" + scope_failures);
+  {
+    daemon::Phase1Composition scoped(
+        Parsed({"--journal", path, "--listen", "127.0.0.1:0", "--worker-listen", "[::1%1]:0"}));
+    Started(scoped);
+    Require(WorkerPort(scoped) != 0 &&
+                Connects({worker::asio::ip::address_v6::loopback(), WorkerPort(scoped)}),
+            "valid numeric Worker scope did not open a loopback listener");
+    scoped.Stop();
+  }
+
   daemon::Phase1Composition composition(correct.config);
   Hooks hook;
   hook.Arm("before_runner_producer");
