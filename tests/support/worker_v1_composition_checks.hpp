@@ -134,6 +134,43 @@ void ListenerLoopbackOnly() {
   Error(Wire(Local(port), "GET /v1/health HTTP/1.1\r\n\r\n"), 400, "request", "malformed_request");
   composition.Stop();
 
+  {
+    worker::asio::io_context context;
+    Tcp::acceptor free_port(context, Local(0));
+    const auto fixed = free_port.local_endpoint().port();
+    const auto options =
+        Parsed({"--journal", path, "--listen", "127.0.0.1:" + std::to_string(fixed),
+                "--worker-listen", "127.0.0.1:0"});
+    daemon::Phase1Composition fixed_rest(options);
+    Hooks startup;
+    startup.Arm("before_runner_producer");
+    ObserveStartup(fixed_rest, startup);
+    free_port.close();
+    Pending bound(startup, [&] {
+      Started(fixed_rest);
+      return Response{200, "HTTP/1.1", {}, {}};
+    });
+    Require(startup.Wait("before_runner_producer"),
+            "fixed REST startup missed the producer barrier");
+    const auto worker_port = WorkerPort(fixed_rest);
+    Require(worker_port != 0 && worker_port != fixed,
+            "automatic Worker bind took the fixed REST port");
+    // Check the reservation, not a chance collision in the kernel's ephemeral allocator.
+    Tcp::acceptor probe(context, Tcp::v4());
+    boost::system::error_code ec;
+    ec = probe.bind(Local(fixed), ec);
+    Require(ec == worker::asio::error::address_in_use || ec == worker::asio::error::access_denied,
+            "fixed REST endpoint was not reserved before starting the runner");
+    Require(!Connects(Local(fixed)) && !Connects(Local(worker_port)),
+            "a bound endpoint listened before the runner producer was constructed");
+    startup.Release("before_runner_producer");
+    Status(bound.Take(), 200, "startup with fixed REST and automatic Worker ports");
+    Require(fixed_rest.listen_port() == fixed && WorkerPort(fixed_rest) == worker_port &&
+                Connects(Local(fixed)) && Connects(Local(worker_port)),
+            "fixed REST and automatic Worker listeners did not both start on distinct ports");
+    fixed_rest.Stop();
+  }
+
   constexpr auto env = "SITOMETRON_WORKER_ENDPOINT";
   for (const auto& inherited :
        {std::optional<std::string>{}, std::optional<std::string>{"inherited"}}) {
