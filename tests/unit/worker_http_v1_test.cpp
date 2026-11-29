@@ -171,6 +171,7 @@ void Error(const Response& response, int expected, std::string_view domain_text,
 void Running(const Response& response) {
   Status(response, 204, "running report");
   Require(response.body.empty(), "204 carried a body");
+  Require(!response.headers.contains("content-length"), "204 carried Content-Length");
 }
 void Ack(const Response& response, bool authorized) {
   Status(response, authorized ? 200 : 202, "terminal report");

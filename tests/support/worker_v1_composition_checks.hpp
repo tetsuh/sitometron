@@ -171,6 +171,42 @@ void ListenerLoopbackOnly() {
     fixed_rest.Stop();
   }
 
+  {
+    worker::asio::io_context context;
+    Tcp::acceptor free_port(context, Local(0));
+    const auto fixed = free_port.local_endpoint().port();
+    const auto options = Parsed({"--journal", path, "--listen", "127.0.0.1:0", "--worker-listen",
+                                 "127.0.0.1:" + std::to_string(fixed)});
+    daemon::Phase1Composition fixed_worker(options);
+    Hooks startup;
+    startup.Arm("before_rest_bind");
+    startup.Arm("before_runner_producer");
+    ObserveStartup(fixed_worker, startup);
+    free_port.close();
+    Pending bound(startup, [&] {
+      Started(fixed_worker);
+      return Response{200, "HTTP/1.1", {}, {}};
+    });
+    Require(startup.Wait("before_rest_bind"), "startup missed the REST bind barrier");
+    // Observe the order without waiting for a random port-0 collision.
+    Tcp::acceptor probe(context, Tcp::v4());
+    boost::system::error_code ec;
+    ec = probe.bind(Local(fixed), ec);
+    Require(ec == worker::asio::error::address_in_use || ec == worker::asio::error::access_denied,
+            "fixed Worker endpoint was not reserved before automatic REST bind");
+    startup.Release("before_rest_bind");
+    Require(startup.Wait("before_runner_producer") && WorkerPort(fixed_worker) == fixed &&
+                fixed_worker.listen_port() == 0 && !Connects(Local(fixed)),
+            "fixed Worker endpoint was not bound-only before starting the runner");
+    startup.Release("before_runner_producer");
+    Status(bound.Take(), 200, "startup with fixed Worker and automatic REST ports");
+    const auto rest_port = fixed_worker.listen_port();
+    Require(WorkerPort(fixed_worker) == fixed && rest_port != 0 && rest_port != fixed &&
+                Connects(Local(fixed)) && Connects(Local(rest_port)),
+            "fixed Worker and automatic REST listeners did not both start on distinct ports");
+    fixed_worker.Stop();
+  }
+
   constexpr auto env = "SITOMETRON_WORKER_ENDPOINT";
   for (const auto& inherited :
        {std::optional<std::string>{}, std::optional<std::string>{"inherited"}}) {

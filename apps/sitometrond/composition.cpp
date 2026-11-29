@@ -758,6 +758,7 @@ bool Phase1Composition::Start(std::string& error) {
     std::optional<std::string> worker_endpoint;
     if (worker_options) {
       // Reserve the REST endpoint before automatic Worker port allocation. Neither accepts yet.
+      (void)impl_->worker_hook.Visit("before_rest_bind");
       if (!impl_->server->Bind(error)) {
         Stop();
         return false;
