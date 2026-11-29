@@ -117,6 +117,14 @@ void JobNotResident() {
   }
 }
 
+void OneRefusedSubmission(Fixture& fixture, const std::array<std::size_t, 4>& before,
+                          bool failed_before) {
+  auto expected = before;
+  ++expected[3];  // Attempted, but no ingress sequence, writer turn or Journal record.
+  Require(fixture.Counts() == expected && fixture.writer->failed() == failed_before,
+          "expected one refused submission with no writer, Journal or latch change");
+}
+
 void NotReadyAndBusy() {
   {
     proc::Directory dir;
@@ -124,10 +132,12 @@ void NotReadyAndBusy() {
     fixture.Prepare();
     Error(fixture.Report("completed"), 409, "worker", "running_not_reported");
     Completed(fixture, fixture.writer->SubmitShutdown());
-    NoWriterChange(fixture, [&] {
-      Error(fixture.Report(), 503, "service", "not_ready");
-      Error(fixture.Report("completed", 2, 2), 404, "job", "job_not_found");
-    });
+    const auto before = fixture.Counts();
+    const auto failed = fixture.writer->failed();
+    Error(fixture.Report(), 503, "service", "not_ready");
+    OneRefusedSubmission(fixture, before, failed);
+    NoWriterChange(fixture,
+                   [&] { Error(fixture.Report("completed", 2, 2), 404, "job", "job_not_found"); });
   }
   for (const bool binding : {false, true}) {
     proc::Directory dir;
@@ -179,7 +189,10 @@ void NotReadyAndBusy() {
     Error(fixture.Report("completed"), 409, "worker", "running_not_reported");
     retired::Hold occupying(*fixture.writer, internal::WriterPhase::kBeforeDequeue);
     const auto fill = SubmitHeld(fixture, retired::Create(2), occupying);
-    NoWriterChange(fixture, [&] { Error(fixture.Report(), 503, "service", "busy"); });
+    const auto before = fixture.Counts();
+    const auto failed = fixture.writer->failed();
+    Error(fixture.Report(), 503, "service", "busy");
+    OneRefusedSubmission(fixture, before, failed);
     occupying.Release();
     Completed(fixture, fill);
   }
@@ -338,13 +351,14 @@ void ErrorEnvelopeAndCodes() {
     At(fixture.worker_hooks, k_after_snapshot);
     fixture.Commit(retired::WorkerFact(1, 2, true));
     const auto counts = fixture.Counts();
+    const auto failed = fixture.writer->failed();
     fixture.worker_hooks.Release(k_after_snapshot);
     auto reply = overlap.Take();
     Error(reply, 409, "worker", "report_conflict");
     NoLeak(reply);
-    Require(fixture.Counts() == counts, "occupied Worker gate admitted a conflicting report");
+    OneRefusedSubmission(fixture, counts, failed);
   }
-  expect("completed", 409, "worker", "report_conflict");
+  NoWriterChange(fixture, [&] { expect("completed", 409, "worker", "report_conflict"); });
   expect("", 409, "job", "event_not_allowed_in_state");
   fixture.Commit(retired::Exit(1));
   expect("completed", 409, "worker", "process_exited");
