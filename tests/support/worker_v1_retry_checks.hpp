@@ -37,24 +37,31 @@ void ClientScript(const std::vector<ClientStep>& steps, worker::Finished wanted,
         const auto expected =
             (i == 0 ? worker::Report{terminal.job, terminal.worker, {}} : terminal)
                 .Request(endpoint.authority);
+        std::latch attempt_finished(1);
         auto peer = std::async(std::launch::async, [&] {
           Tcp::socket socket(context);
           acceptor.accept(socket);
           std::string received(expected.size(), '\0');
           worker::asio::read(socket, worker::asio::buffer(received));
           if (!step.bytes.empty()) Write(socket, step.bytes);
-          if (step.expire) {
-            // Keep the socket open until the client's own cancellation causes connection closure.
-            (void)ReadClose(socket);
-          }
+          // Keep the incomplete response open through the attempt, independent of the socket
+          // error the peer would see when the client aborts a read.
+          if (step.expire) attempt_finished.wait();
           return received;
         });
         bool expiry_called = false;
-        const auto reply = worker::Exchange(endpoint, report, [&](worker::Wait point) {
-          if (step.expire != point) return false;
-          expiry_called = true;
-          return true;
-        });
+        const auto reply = [&] {
+          struct FinishAttempt {
+            std::latch& finished;
+            ~FinishAttempt() { finished.count_down(); }
+          };
+          const FinishAttempt on_exit{attempt_finished};
+          return worker::Exchange(endpoint, report, [&](worker::Wait point) {
+            if (step.expire != point) return false;
+            expiry_called = true;
+            return true;
+          });
+        }();
         Require(peer.get() == expected,
                 "the test Worker did not resend the identical request bytes");
         Require(reply.status == step.status && (!step.expire || expiry_called),

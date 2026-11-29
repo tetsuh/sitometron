@@ -680,6 +680,10 @@ if(SITOMETRON_BUILD_TESTS)
     add_executable(sitometron_process_test_child tests/support/process_test_child.cpp)
     # Only this whole executable is single-threaded, including its descendant mode.
     target_compile_definitions(sitometron_process_test_child PRIVATE BOOST_ASIO_DISABLE_THREADS)
+    if(WIN32)
+      # Asio's IOCP timer service needs a helper thread; select handles timers inline.
+      target_compile_definitions(sitometron_process_test_child PRIVATE BOOST_ASIO_DISABLE_IOCP)
+    endif()
     target_link_libraries(sitometron_process_test_child PRIVATE
       sitometron_process_test_platform Boost::asio Boost::beast nlohmann_json::nlohmann_json)
     sitometron_enable_project_warnings(sitometron_process_test_child)

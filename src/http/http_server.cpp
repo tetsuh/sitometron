@@ -1656,10 +1656,16 @@ bool Server::Bind(std::string& error) {
     return false;
   }
   boost::system::error_code address_error;
-  const auto address = asio::ip::make_address(impl_->options.listen_address, address_error);
+  auto address = asio::ip::make_address(impl_->options.listen_address, address_error);
   if (address_error || !address.is_loopback()) {
     error = "listen address must be loopback";
     return false;
+  }
+  if (impl_->worker_backend && address.is_v6()) {
+    // IPv6 loopback does not need a scope; Windows can reject one at bind time.
+    auto loopback = address.to_v6();
+    loopback.scope_id(0);
+    address = loopback;
   }
   if (impl_->options.target_limit_bytes < 2048 || impl_->options.header_limit_bytes < 8192 ||
       impl_->options.body_limit_bytes < 4096 || impl_->options.header_timeout_ms == 0 ||

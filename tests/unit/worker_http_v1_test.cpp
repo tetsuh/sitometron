@@ -11,6 +11,7 @@
 #include <functional>
 #include <future>
 #include <iostream>
+#include <latch>
 #include <map>
 #include <memory>
 #include <mutex>
