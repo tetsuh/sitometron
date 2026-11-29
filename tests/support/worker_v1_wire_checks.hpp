@@ -303,6 +303,90 @@ bool WorkerSchemaAccepts(const Json& root, const Json& schema, const Json& insta
   return true;
 }
 
+// In OpenAPI 3.1, a schema's $ref applies alongside local constraints. Inspect every
+// layer, including property constraints added beside a reference (not just the final target).
+using WorkerSchemaLayers = std::vector<const Json*>;
+
+WorkerSchemaLayers WorkerLayers(const Json& root, const Json& schema) {
+  WorkerSchemaLayers layers{&schema};
+  while (layers.back()->contains("$ref")) {
+    Require(layers.size() < 16, "Worker schema local reference cycle or excessive depth");
+    const auto ref = layers.back()->at("$ref").get<std::string>();
+    Require(ref.starts_with("#/"), "Worker schema reference must be local");
+    layers.push_back(&root.at(Json::json_pointer(ref.substr(1))));
+  }
+  return layers;
+}
+
+WorkerSchemaLayers WorkerFieldLayers(const Json& root, const WorkerSchemaLayers& layers,
+                                     std::string_view field) {
+  WorkerSchemaLayers result;
+  for (const auto* layer : layers) {
+    if (!layer->contains("properties")) continue;
+    const auto& properties = layer->at("properties");
+    const auto member = properties.find(std::string(field));
+    if (member == properties.end()) continue;
+    const auto member_layers = WorkerLayers(root, *member);
+    result.insert(result.end(), member_layers.begin(), member_layers.end());
+  }
+  return result;
+}
+
+bool WorkerUnrestricted(const Json& root, const Json& schema) {
+  for (const auto* layer : WorkerLayers(root, schema)) {
+    if (*layer == true) continue;
+    if (!layer->is_object()) return false;
+    for (const auto& key : ObjectKeys(*layer)) {
+      if (key != "$ref" && key != "description") return false;
+    }
+  }
+  return true;
+}
+
+void CheckOpenWorkerObject(const Json& root, const WorkerSchemaLayers& layers,
+                           std::initializer_list<std::string_view> known_fields,
+                           std::string_view label) {
+  bool typed_object = false;
+  for (const auto* layer : layers) {
+    if (*layer == true) continue;
+    Require(layer->is_object() && !layer->contains("const") && !layer->contains("enum") &&
+                !layer->contains("maxProperties"),
+            std::string(label) + " must allow unrestricted extension members");
+    if (layer->contains("type")) {
+      Require(layer->at("type") == "object", std::string(label) + " must be an object");
+      typed_object = true;
+    }
+    if (layer->contains("additionalProperties")) {
+      Require(WorkerUnrestricted(root, layer->at("additionalProperties")),
+              std::string(label) + " must allow unrestricted extension members");
+    }
+    if (!layer->contains("properties")) continue;
+    for (const auto& field : layer->at("properties").items()) {
+      if (std::ranges::find(known_fields, field.key()) == known_fields.end()) {
+        Require(WorkerUnrestricted(root, field.value()),
+                std::string(label) + " must allow unrestricted extension members");
+      }
+    }
+  }
+  Require(typed_object, std::string(label) + " must be an object");
+}
+
+void CheckWorkerErrorString(const Json& root, const WorkerSchemaLayers& error,
+                            std::string_view field) {
+  bool typed_string = false;
+  const auto label = "Worker error " + std::string(field) + " must be an unrestricted string";
+  for (const auto* layer : WorkerFieldLayers(root, error, field)) {
+    if (*layer == true) continue;
+    for (const auto& key : ObjectKeys(*layer)) {
+      Require(key == "$ref" || key == "description" || key == "type", label);
+    }
+    if (!layer->contains("type")) continue;
+    Require(layer->at("type") == "string", label);
+    typed_string = true;
+  }
+  Require(typed_string, label);
+}
+
 struct WorkerSchemaVectors {
   std::vector<Json> valid;
   std::vector<Json> invalid;
@@ -430,6 +514,13 @@ void OpenApiContract() {
                   Strings(contents.at("required")) ==
                       std::set<std::string>{"code", "details", "domain", "message"},
               "wrong Worker error envelope schema");
+      const auto envelope_layers = WorkerLayers(doc, error_ref);
+      const auto error_layers = WorkerFieldLayers(doc, envelope_layers, "error");
+      CheckOpenWorkerObject(doc, envelope_layers, {"error"}, "Worker error envelope");
+      CheckOpenWorkerObject(doc, error_layers, {"code", "details", "domain", "message"},
+                            "Worker nested error object");
+      for (const auto field : {"domain", "code", "message"})
+        CheckWorkerErrorString(doc, error_layers, field);
       const auto details = Deref(doc, contents.at("properties").at("details"));
       Require(details.at("type") == "object" && details.at("maxProperties") == 0,
               "Worker error details must be pinned to an empty object");
@@ -462,13 +553,18 @@ void OpenApiContract() {
       details_array["error"]["details"] = Json::array();
       auto missing_message = envelope;
       missing_message["error"].erase("message");
-      auto wrong_domain_type = envelope;
-      wrong_domain_type["error"]["domain"] = 1;
-      CheckWorkerInstances(doc, error_ref,
-                           {{envelope},
-                            {Json::object(), error, nonempty_details, details_array,
-                             missing_message, wrong_domain_type}},
-                           route_status + " error");
+      auto extended_envelope = envelope;
+      extended_envelope["future_top_level"] = Json::object({{"nested", false}});
+      extended_envelope["error"]["future_error_field"] = Json::array({1, nullptr});
+      WorkerSchemaVectors errors{
+          {envelope, extended_envelope},
+          {Json::object(), error, nonempty_details, details_array, missing_message}};
+      for (const auto field : {"domain", "code", "message"}) {
+        auto wrong_type = envelope;
+        wrong_type["error"][field] = 1;
+        errors.invalid.push_back(std::move(wrong_type));
+      }
+      CheckWorkerInstances(doc, error_ref, errors, route_status + " error");
       if (std::string_view(status) == "405") {
         const auto& headers = answer.at("headers");
         Require(ObjectKeys(headers) == std::set<std::string>{"Allow"},
@@ -499,6 +595,8 @@ void OpenApiContract() {
                     (ack.value("const", Json()) == acknowledged ||
                      ack.value("enum", Json()) == Json::array({acknowledged})),
                 "ACK response code and boolean schema disagree");
+        CheckOpenWorkerObject(doc, WorkerLayers(doc, ack_ref), {"acknowledged"},
+                              acknowledged ? "Worker 200 ACK" : "Worker 202 ACK");
         const Json plain{{"acknowledged", acknowledged}};
         const Json extended{{"acknowledged", acknowledged}, {"extension", 1}};
         const Json opposite{{"acknowledged", !acknowledged}};
