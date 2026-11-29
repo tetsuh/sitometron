@@ -125,6 +125,11 @@ void ClientRetries() {
   const auto retry = [](unsigned status, std::string_view code) {
     return ClientStep{ReplyBytes(status, Json{{"error", {{"code", code}}}}.dump()), {}, status};
   };
+  std::string nul_body = R"({"acknowledged":true})";
+  nul_body.push_back('\0');
+  nul_body.append("trailing bytes");
+  // Both the NUL and trailer belong to the complete 200 body. The next exchange must retry.
+  ClientScript({no_ack(nul_body), ack}, worker::Finished::kAcknowledged);
   ClientScript({pending, pending, no_ack(""), no_ack(R"({"acknowledged":false})"),
                 no_ack("not JSON"), no_ack(R"({"acknowledged":false,"acknowledged":true})"),
                 no_ack(R"({"acknowledged":true,"acknowledged":false})"),

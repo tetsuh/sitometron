@@ -141,7 +141,7 @@ inline Reply Exchange(const Endpoint& endpoint, const Report& report, const Expi
 }
 
 inline bool Acknowledged(const Reply& reply) {
-  if (reply.status != 200) return false;
+  if (reply.status != 200 || reply.body.find('\0') != std::string::npos) return false;
   unsigned occurrences = 0;
   const auto value = Json::parse(
       reply.body,
