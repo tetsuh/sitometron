@@ -247,11 +247,6 @@ void RepetitionAnsweredFromBinding() {
       Ack(fixture.Report(outcome), true);
     });
     const auto port = fixture.worker_port;
-    // Keep the future different endpoint's port selected while the old endpoint is still active.
-    worker::asio::io_context context;
-    Tcp::acceptor reserve(context, Local(0));
-    const auto changed = reserve.local_endpoint().port();
-    reserve.close();
     DurablePrefix(fixture, other_dir.path());
     DurablePrefix(fixture, off_dir.path());
     fixture.NextCommit(core::LogicalCommitResult::kDefiniteFailure);
@@ -261,18 +256,21 @@ void RepetitionAnsweredFromBinding() {
     Ack(fixture.Report(outcome), true);
     Require(fixture.Counts() == counts && fixture.writer->failed(),
             "latched service disturbed authorized read");
-    fixture.Stop();
+    {
+      // Bind the replacement directly to port 0 while the original still owns its port.
+      Fixture moved(other_dir.path());
+      const auto changed = moved.worker_port;
+      fixture.Stop();
+      Require(changed != 0 && changed != port && moved.worker_port == changed &&
+                  moved.Snapshot().pending_worker_event_ack && Connects(Local(changed)) &&
+                  !Connects(Local(port)),
+              "restarted daemon unexpectedly answered at the old endpoint");
+    }
     {
       Fixture restarted(live_dir.path(), {.port = port});
       Require(restarted.worker_port == port && !restarted.Snapshot().process_exit_confirmed,
               "restart failed to restore the same fixed endpoint or unconfirmed process");
       NoWriterChange(restarted, [&] { Ack(restarted.Report(outcome), true); });
-    }
-    {
-      Fixture moved(other_dir.path(), {.port = changed});
-      Require(changed != port && moved.worker_port == changed &&
-                  moved.Snapshot().pending_worker_event_ack && !Connects(Local(port)),
-              "restarted daemon unexpectedly answered at the old endpoint");
     }
     {
       Fixture off(off_dir.path(), {.with_worker = false});

@@ -301,10 +301,13 @@ void ListenerHasItsOwnThread() {
     const auto phase = internal::WriterPhase::kBeforeCommit;
     Require(fixture.writer->ArmBarrier(phase), "could not arm creation writer hold");
     const auto seq = fixture.writer->CopyIngressSequences().back() + 1;
+    const auto before_rest = fixture.writer->await_attempt_count();
     Pending external(
         backend.hooks, [&] { return Wire(Local(rest.port()), create_request); },
         [&] { (void)fixture.writer->Release(seq, phase); });
     Require(fixture.writer->WaitUntil(seq, phase), "creation never reached precommit phase");
+    Require(fixture.writer->WaitForAwaitAttempts(before_rest + 1),
+            "External REST did not wait for the held creation");
     const auto n = fixture.writer->await_attempt_count();
     const auto completed = fixture.writer->completion_count();
     Pending worker_request(
