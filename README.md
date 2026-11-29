@@ -104,18 +104,25 @@ empty `applications` array, the registered set is empty and a valid create retur
 `422 job/unknown_application` before ingress, even while admission is closed. Registration changes
 only that lookup: routing, media type, size, JSON, and request-validation errors retain their order.
 
-Issue #141 starts the registered executable as one local process under ADR-0016. The Worker
-protocol (#127) and timer port (#128) do not exist yet. A process that exits on its own while
-its Job is still `preparing` ends the Job `failed`, with its exit confirmed and cleanup status
-recorded, because nothing reports `worker_running`. A process that exits after a cancel keeps
-the outcome the cancel latched (`cancelled`).
-A process that does not exit stays in `preparing` until cancel; no preparation timeout fires.
-On Linux, a process that ignores SIGTERM after cancel stays in `stopping` until daemon shutdown
-force-stops it, leaving the Job unresolved on the next start. External REST v1 has no terminate
-route. No Job can succeed before #127. Gate #123 owns the end-to-end path. Without
-`--applications`, the registered set remains empty. Unresolved Jobs after restart still close
-admission (`OPS-004`). Executable digests are verified only at startup, not again at launch;
-stops target only the created process, never its descendants.
+Issue #141 starts the registered executable as one local process under ADR-0016. Issue #147
+implements [Worker HTTP v1](schemas/openapi/worker-v1.openapi.json) under ADR-0017. Set
+`--worker-listen ADDRESS:PORT` to enable its separate loopback listener and I/O thread. Port `0`
+selects a free port. Each child receives the bound `SITOMETRON_WORKER_ENDPOINT` in its environment;
+a Worker reports `running`, then repeats its terminal outcome until acknowledged. Use the same
+fixed endpoint across restarts if a surviving Worker must be able to reconnect. The listener has
+no credentials, so every local process that can reach it is trusted.
+
+Without `--worker-listen`, there is no Worker listener and the child inherits any existing
+`SITOMETRON_WORKER_ENDPOINT`; unset it for protocol-less operation. A protocol-less child that
+exits while still `preparing` ends the Job `failed`, with exit and cleanup recorded. A process
+that exits after cancel keeps the latched `cancelled` outcome. The timer port (#128) is not yet
+implemented, so no preparation timeout fires. A process that never reports `running` or that
+reports a terminal outcome but does not exit keeps its Job resident until the process exits, by
+itself or after a stop. On Linux a process ignoring SIGTERM after cancel can stay in `stopping`
+until daemon shutdown force-stops it. External REST v1 has no terminate
+route. Gate #123 owns the end-to-end path. Unresolved Jobs after restart still close admission
+(`OPS-004`). Executable digests are verified only at startup; stops target only the created
+process, never its descendants.
 
 ```sh
 build/dev-linux/sitometrond --journal /path/to/journal \
