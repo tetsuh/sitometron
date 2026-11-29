@@ -5,9 +5,11 @@
 // not either of the test ports in the lifecycle fixture.
 template <typename Composition>
 std::uint16_t WorkerPort(const Composition& composition) {
-  if constexpr (requires { composition.worker_listen_port(); })
+  if constexpr (requires { composition.worker_listen_port(); }) {
     return composition.worker_listen_port();
-  return 0;
+  } else {
+    return 0;
+  }
 }
 
 template <typename Composition>
