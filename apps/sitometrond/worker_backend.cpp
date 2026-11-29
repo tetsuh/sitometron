@@ -178,7 +178,9 @@ std::shared_ptr<http::Server> StartWorkerListenerForTest(const StartupConfig& op
                                                          bool (*hook)(void*, std::string_view),
                                                          std::string& error) {
   auto listener = std::make_shared<ListeningWorker>(options, writer, WorkerTestHook{context, hook});
-  if (!listener->server.Start(error)) return {};
+  if (!listener->server.Bind(error)) return {};
+  (void)WorkerTestHook{context, hook}.Visit("fixture_worker_bound");
+  if (!listener->server.StartListening(error)) return {};
   auto* const server = &listener->server;
   return {std::move(listener), server};
 }

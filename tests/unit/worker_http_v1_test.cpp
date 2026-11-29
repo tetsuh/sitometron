@@ -188,6 +188,7 @@ class Hooks final {
   static bool Visit(void* ctx, std::string_view point) {
     return static_cast<Hooks*>(ctx)->OnPoint(point);
   }
+  void AfterBind(std::function<void()> action) { after_bind_ = std::move(action); }
   void Arm(std::string_view point, bool result = true) {
     std::lock_guard lock(mutex_);
     slots_[std::string(point)] = Slot{false, false, result};
@@ -222,6 +223,7 @@ class Hooks final {
     bool result;
   };
   bool OnPoint(std::string_view point) {
+    if (point == "fixture_worker_bound" && after_bind_) std::exchange(after_bind_, {})();
     std::unique_lock lock(mutex_);
     const auto it = slots_.find(point);
     if (it == slots_.end() || it->second.entered) return true;
@@ -233,6 +235,7 @@ class Hooks final {
   }
   std::mutex mutex_;
   std::condition_variable changed_;
+  std::function<void()> after_bind_;
   std::map<std::string, Slot, std::less<>> slots_;
   bool finished_ = false;
 };
@@ -334,7 +337,8 @@ struct FixtureOptions {
 
 class Fixture final {
  public:
-  explicit Fixture(const std::filesystem::path& directory, FixtureOptions settings = {}) {
+  explicit Fixture(const std::filesystem::path& directory, FixtureOptions settings = {},
+                   std::function<void()> after_bind = {}) {
     std::filesystem::create_directories(directory);
     const auto path = Text(directory);
     const auto replay = journal::ReplayJournal(journal::SystemFileSystem(), path,
@@ -361,6 +365,7 @@ class Fixture final {
                                   std::vector<std::string>{"app"});
     options.http.listen_port = settings.port;
     if (settings.with_worker) {
+      worker_hooks.AfterBind(std::move(after_bind));
       auto [owner, bound_port] = StartWorker(options, *writer, *rest, worker_hooks);
       listener_ = std::move(owner);
       worker_port = bound_port;

@@ -223,10 +223,23 @@ void RunningAfterLaunchObserved() {
   }
 }
 
+std::uint16_t ReserveFixedReplayPort(Tcp::acceptor& reservation, std::uint16_t old_port) {
+  reservation.open(Tcp::v4());
+  reservation.set_option(Tcp::acceptor::reuse_address(true));
+  // Test an explicitly selected nonzero port, not whether port 0 happens to change on restart.
+  for (std::uint16_t candidate = 22000; candidate < 22100; ++candidate) {
+    if (candidate == old_port) continue;
+    boost::system::error_code error;
+    if (!reservation.bind(Local(candidate), error)) return candidate;
+  }
+  throw std::runtime_error("no explicit Worker replay test port could be reserved");
+}
+
 void RepetitionAnsweredFromBinding() {
   for (const bool failed : {false, true}) {
     proc::Directory live_dir;
     proc::Directory other_dir;
+    proc::Directory fixed_dir;
     proc::Directory off_dir;
     Fixture fixture(live_dir.path());
     fixture.Prepare();
@@ -248,6 +261,7 @@ void RepetitionAnsweredFromBinding() {
     });
     const auto port = fixture.worker_port;
     DurablePrefix(fixture, other_dir.path());
+    DurablePrefix(fixture, fixed_dir.path());
     DurablePrefix(fixture, off_dir.path());
     fixture.NextCommit(core::LogicalCommitResult::kDefiniteFailure);
     Completed(fixture, retired::Submit(*fixture.writer, retired::Create(2)),
@@ -260,11 +274,22 @@ void RepetitionAnsweredFromBinding() {
       // Bind the replacement directly to port 0 while the original still owns its port.
       Fixture moved(other_dir.path());
       const auto changed = moved.worker_port;
+      worker::asio::io_context context;
+      Tcp::acceptor reservation(context);
+      const auto fixed = ReserveFixedReplayPort(reservation, port);
+      // Both sockets are bind-only and address-reusable during the controlled handoff.
+      // Release the reservation after the fixture binds, before it can accept.
+      Fixture fixed_replay(fixed_dir.path(), {.port = fixed}, [&] { reservation.close(); });
       fixture.Stop();
       Require(changed != 0 && changed != port && moved.worker_port == changed &&
                   moved.Snapshot().pending_worker_event_ack && Connects(Local(changed)) &&
                   !Connects(Local(port)),
               "restarted daemon unexpectedly answered at the old endpoint");
+      Require(!reservation.is_open() && fixed != 0 && fixed != port &&
+                  fixed_replay.worker_port == fixed &&
+                  fixed_replay.Snapshot().pending_worker_event_ack && !Connects(Local(port)),
+              "fixed-port replay did not retain the binding on its configured endpoint only");
+      NoWriterChange(fixed_replay, [&] { Ack(fixed_replay.Report(outcome), true); });
     }
     {
       Fixture restarted(live_dir.path(), {.port = port});
