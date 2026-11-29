@@ -21,9 +21,13 @@
 #include <vector>
 
 #ifdef _WIN32
-#include <iphlpapi.h>
+// IP Helper uses Win32 types; load Winsock 2 before the Windows headers.
+// clang-format off
 #include <winsock2.h>
+#include <windows.h>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
+// clang-format on
 #else
 #include <net/if.h>
 #include <netinet/in.h>
