@@ -12,10 +12,12 @@
 #include <boost/asio/write.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/http.hpp>
+#include <boost/none.hpp>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <stdexcept>
@@ -105,6 +107,10 @@ inline asio::awaitable<Reply> ExchangeOnce(Tcp::socket& socket, const Endpoint& 
   bool interim = false;
   for (;;) {
     http::response_parser<http::string_body> parser;
+    // A valid response can carry extensions larger than Beast's defaults. The body
+    // limit can be disabled; the header API needs the largest representable limit.
+    parser.header_limit(std::numeric_limits<std::uint32_t>::max());
+    parser.body_limit(boost::none);
     maybe_expire(interim ? Wait::kHeaderAfterInterim : Wait::kFirstHeader);
     (void)co_await http::async_read_header(socket, buffer, parser, token);
     if (ec) co_return Reply{};
