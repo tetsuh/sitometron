@@ -1294,11 +1294,13 @@ asio::awaitable<bool> WriteResponse(tcp::socket& socket, const ResponseSpec& spe
   if (spec.status != 204) response.set(http::field::content_type, "application/json");
   if (spec.allow) response.set(http::field::allow, *spec.allow);
   if (spec.location) response.set(http::field::location, *spec.location);
-  if (suppress_body) {
-    response.content_length(static_cast<std::uint64_t>(spec.body.size()));
-  } else {
-    response.body() = spec.body;
-    response.prepare_payload();
+  if (spec.status != 204) {
+    if (suppress_body) {
+      response.content_length(static_cast<std::uint64_t>(spec.body.size()));
+    } else {
+      response.body() = spec.body;
+      response.prepare_payload();
+    }
   }
   response.keep_alive(false);
   auto [error, ignored] =
