@@ -20,6 +20,15 @@
 #include <variant>
 #include <vector>
 
+#ifdef _WIN32
+#include <iphlpapi.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <net/if.h>
+#include <netinet/in.h>
+#endif
+
 #include "handoff_probe.hpp"
 #include "job_orchestrator.hpp"
 #include "runner_internal.hpp"
@@ -410,6 +419,30 @@ bool ParseUnsigned(std::string_view text, std::uint64_t& value) {
   return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
 }
 
+// The scope is not needed to bind IPv6 loopback, but the option must be valid in full.
+// Validate it here instead of forwarding the suffix to Asio's permissive conversion.
+bool StripWorkerScope(std::string& address) {
+  if (address.find('\0') != std::string::npos) return false;
+  const auto percent = address.find('%');
+  if (percent == std::string::npos) return true;
+  const auto text = std::string_view(address);
+  const auto base = text.substr(0, percent);
+  const auto scope = text.substr(percent + 1);
+  if (base.find(':') == std::string_view::npos || scope.empty() ||
+      scope.find('%') != std::string_view::npos)
+    return false;
+  if (std::ranges::all_of(scope, [](char digit) { return digit >= '0' && digit <= '9'; })) {
+    decltype(sockaddr_in6{}.sin6_scope_id) scope_id = 0;
+    const auto* const end = scope.data() + scope.size();
+    const auto parsed = std::from_chars(scope.data(), end, scope_id);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) return false;
+  } else if (::if_nametoindex(std::string(scope).c_str()) == 0) {
+    return false;
+  }
+  address.resize(percent);
+  return true;
+}
+
 bool ParseListen(std::string_view text, std::string& address, std::uint16_t& port) {
   std::string_view port_text;
   if (text.starts_with('[')) {
@@ -657,6 +690,10 @@ bool Phase1Composition::Start(std::string& error) {
       worker_options = impl_->config.http;
       worker_options->listen_address = listen->address;
       worker_options->listen_port = listen->port;
+      if (!StripWorkerScope(worker_options->listen_address)) {
+        error = "worker listen address is malformed";
+        return false;
+      }
       if (!http::ServerAccess::ValidateWorkerListener(*worker_options, impl_->config.http, error))
         return false;
     }

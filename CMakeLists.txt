@@ -260,6 +260,11 @@ if(SITOMETRON_ENABLE_HTTP)
       sitometron::registry
       sitometron::identity
       sitometron::process)
+  if(WIN32)
+    # Native Worker startup interface-name lookup; not an HTTP or core dependency.
+    target_link_libraries(sitometrond_composition PRIVATE Iphlpapi)
+    target_compile_definitions(sitometrond_composition PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+  endif()
   sitometron_enable_project_warnings(sitometrond_composition)
   sitometron_enable_sanitizers(sitometrond_composition)
 endif()
