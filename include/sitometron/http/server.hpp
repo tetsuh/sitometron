@@ -74,8 +74,12 @@ class Server final {
   Server(const Server&) = delete;
   Server& operator=(const Server&) = delete;
 
+  // Bind reserves an endpoint without accepting connections. Start retains the combined path.
+  [[nodiscard]] bool Bind(std::string& error);
+  [[nodiscard]] bool StartListening(std::string& error);
   [[nodiscard]] bool Start(std::string& error);
   void Stop() noexcept;
+  [[nodiscard]] const std::string& bound_address() const noexcept;
   [[nodiscard]] std::uint16_t port() const noexcept;
 
   struct Impl;

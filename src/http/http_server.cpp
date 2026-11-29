@@ -1162,6 +1162,7 @@ struct Server::Impl {
   tcp::acceptor acceptor;
   std::atomic_bool stopping{false};
   std::thread thread;
+  std::string bound_address;
   std::uint16_t port = 0;
 };
 
@@ -1511,9 +1512,9 @@ Server::Server(Options options, Backend& backend)
 
 Server::~Server() { Stop(); }
 
-bool Server::Start(std::string& error) {
-  if (impl_->thread.joinable()) {
-    error = "server is already running";
+bool Server::Bind(std::string& error) {
+  if (impl_->acceptor.is_open()) {
+    error = "server is already bound";
     return false;
   }
   boost::system::error_code address_error;
@@ -1552,15 +1553,43 @@ bool Server::Start(std::string& error) {
     return false;
   }
   open_error = impl_->acceptor.set_option(tcp::acceptor::reuse_address(true), open_error);
-  open_error = impl_->acceptor.bind({address, impl_->options.listen_port}, open_error);
   if (!open_error)
-    open_error = impl_->acceptor.listen(asio::socket_base::max_listen_connections, open_error);
+    open_error = impl_->acceptor.bind({address, impl_->options.listen_port}, open_error);
+  const auto endpoint = open_error ? tcp::endpoint{} : impl_->acceptor.local_endpoint(open_error);
   if (open_error) {
     error = "cannot bind listener";
     open_error = impl_->acceptor.close(open_error);
     return false;
   }
-  impl_->port = impl_->acceptor.local_endpoint().port();
+  if (endpoint.address().is_v6()) {
+    auto ipv6 = endpoint.address().to_v6();
+    ipv6.scope_id(0);
+    impl_->bound_address = ipv6.to_string();
+  } else {
+    impl_->bound_address = endpoint.address().to_string();
+  }
+  impl_->port = endpoint.port();
+  return true;
+}
+
+bool Server::StartListening(std::string& error) {
+  if (impl_->thread.joinable()) {
+    error = "server is already running";
+    return false;
+  }
+  if (!impl_->acceptor.is_open()) {
+    error = "server is not bound";
+    return false;
+  }
+  boost::system::error_code listen_error;
+  listen_error = impl_->acceptor.listen(asio::socket_base::max_listen_connections, listen_error);
+  if (listen_error) {
+    error = "cannot bind listener";
+    listen_error = impl_->acceptor.close(listen_error);
+    impl_->port = 0;
+    impl_->bound_address.clear();
+    return false;
+  }
   impl_->stopping.store(false);
   impl_->io.restart();
   asio::co_spawn(impl_->io, AcceptLoop(*impl_), asio::detached);
@@ -1568,16 +1597,28 @@ bool Server::Start(std::string& error) {
   return true;
 }
 
-void Server::Stop() noexcept {
-  if (!impl_ || !impl_->thread.joinable()) return;
-  impl_->stopping.store(true);
-  impl_->io.stop();
-  impl_->thread.join();
-  boost::system::error_code error;
-  error = impl_->acceptor.cancel(error);
-  error = impl_->acceptor.close(error);
+bool Server::Start(std::string& error) {
+  if (impl_->thread.joinable()) {
+    error = "server is already running";
+    return false;
+  }
+  return Bind(error) && StartListening(error);
 }
 
+void Server::Stop() noexcept {
+  if (impl_->thread.joinable()) {
+    impl_->stopping.store(true);
+    impl_->io.stop();
+    impl_->thread.join();
+  }
+  if (impl_->acceptor.is_open()) {
+    boost::system::error_code error;
+    error = impl_->acceptor.cancel(error);
+    error = impl_->acceptor.close(error);
+  }
+}
+
+const std::string& Server::bound_address() const noexcept { return impl_->bound_address; }
 std::uint16_t Server::port() const noexcept { return impl_ ? impl_->port : 0; }
 
 }  // namespace sitometron::http
