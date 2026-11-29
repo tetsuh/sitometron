@@ -713,7 +713,8 @@ Route ClassifyWorkerRoute(std::string_view path, std::string& job_id) {
   if (!path.starts_with(prefix)) return Route::kNone;
   const auto rest = path.substr(prefix.size());
   const auto separator = rest.find('/');
-  if (separator == 0 || separator == std::string_view::npos) return Route::kNone;
+  if (separator == std::string_view::npos) return Route::kNone;
+  // Match the action even with an empty ID; dispatch validates the body before the ID.
   const auto action = rest.substr(separator);
   if (action != "/running" && action != "/outcome") return Route::kNone;
   job_id = rest.substr(0, separator);
