@@ -76,9 +76,10 @@ struct Reply {
 };
 
 enum class Wait { kFirstHeader, kHeaderAfterInterim, kBody };
-// Non-empty only in clock-free fixtures. The fixture decides at a particular pending read
-// boundary whether to expire this attempt. With no fixture, an ordinary finite deadline applies.
+// Fixtures decide synthetic expiry at a read boundary; the watchdog also bounds broken fixtures
+// and never decides their expected ordering.
 using ExpireAt = std::function<bool(Wait)>;
+inline constexpr auto k_attempt_deadline = std::chrono::seconds(5);
 
 inline void EndAttempt(Tcp::socket& socket) {
   // A composed read can be between native reads while it consumes buffered bytes. Closing
@@ -124,13 +125,10 @@ inline Reply Exchange(const Endpoint& endpoint, const Report& report, const Expi
   asio::io_context io;
   Tcp::socket socket(io);
   const std::string request = report.Request(endpoint.authority);
-  asio::steady_timer timer(io);
-  if (!expire) {
-    timer.expires_after(std::chrono::seconds(5));
-    timer.async_wait([&](const boost::system::error_code& ec) {
-      if (!ec) EndAttempt(socket);
-    });
-  }
+  asio::steady_timer timer(io, k_attempt_deadline);
+  timer.async_wait([&](const boost::system::error_code& ec) {
+    if (!ec) EndAttempt(socket);
+  });
   Reply answer;
   asio::co_spawn(io, ExchangeOnce(socket, endpoint, request, expire),
                  [&](std::exception_ptr error, Reply reply) {

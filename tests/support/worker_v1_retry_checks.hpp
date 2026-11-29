@@ -20,6 +20,32 @@ struct ClientStep {
   unsigned status;
 };
 
+worker::asio::awaitable<std::string> ScriptPeer(Tcp::acceptor& acceptor, Tcp::socket& socket,
+                                                std::string_view response) {
+  co_await acceptor.async_accept(socket, worker::asio::use_awaitable);
+  worker::http::request_parser<worker::http::string_body> parser;
+  parser.eager(true);
+  std::string received;
+  std::size_t consumed = 0;
+  std::array<char, 4096> bytes{};
+  while (!parser.is_done()) {
+    const auto count =
+        co_await socket.async_read_some(worker::asio::buffer(bytes), worker::asio::use_awaitable);
+    received.append(bytes.data(), count);
+    boost::system::error_code error;
+    consumed += parser.put(
+        worker::asio::buffer(received.data() + consumed, received.size() - consumed), error);
+    if (error && error != worker::http::error::need_more)
+      throw boost::system::system_error(error, "framing scripted Worker request");
+  }
+  Require(consumed == received.size(), "trailing bytes after scripted Worker request");
+  if (!response.empty()) {
+    (void)co_await worker::asio::async_write(socket, worker::asio::buffer(response),
+                                             worker::asio::use_awaitable);
+  }
+  co_return received;
+}
+
 void ClientScript(const std::vector<ClientStep>& steps, worker::Finished wanted,
                   std::optional<std::size_t> stop_after = std::nullopt) {
   worker::asio::io_context context;
@@ -39,11 +65,28 @@ void ClientScript(const std::vector<ClientStep>& steps, worker::Finished wanted,
                 .Request(endpoint.authority);
         std::latch attempt_finished(1);
         auto peer = std::async(std::launch::async, [&] {
+          context.restart();
           Tcp::socket socket(context);
-          acceptor.accept(socket);
-          std::string received(expected.size(), '\0');
-          worker::asio::read(socket, worker::asio::buffer(received));
-          if (!step.bytes.empty()) Write(socket, step.bytes);
+          worker::asio::steady_timer fallback(context, worker::k_attempt_deadline);
+          bool expired = false;
+          fallback.async_wait([&](const boost::system::error_code& error) {
+            if (error) return;
+            expired = true;
+            worker::EndAttempt(socket);
+            boost::system::error_code ignored;
+            ignored = acceptor.close(ignored);
+          });
+          std::string received;
+          std::exception_ptr failure;
+          worker::asio::co_spawn(context, ScriptPeer(acceptor, socket, step.bytes),
+                                 [&](std::exception_ptr error, std::string request) {
+                                   (void)fallback.cancel();
+                                   failure = std::move(error);
+                                   received = std::move(request);
+                                 });
+          context.run();
+          Require(!expired, "scripted Worker request did not complete before the peer deadline");
+          if (failure) std::rethrow_exception(failure);
           // Keep the incomplete response open through the attempt, independent of the socket
           // error the peer would see when the client aborts a read.
           if (step.expire) attempt_finished.wait();

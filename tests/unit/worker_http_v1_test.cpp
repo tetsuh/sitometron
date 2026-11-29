@@ -6,6 +6,7 @@
 #include <boost/hash2/sha2.hpp>
 #include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
