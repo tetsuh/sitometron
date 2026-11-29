@@ -11,6 +11,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "job_supervisor.hpp"
@@ -110,6 +111,7 @@ struct Completion {
   enum class Code { kSuccess, kReducerRejection, kResidentLimit, kServiceFailed };
   Code code = Code::kServiceFailed;
   std::optional<Rejection> rejection;
+  bool normalized_to_late_worker_event = false;
 };
 // The result of creating a Job: the ingress result and, when it is admitted, the generated Job
 // identity. The Job exists only once the completion of `ingress.ingress_sequence` reports success.
@@ -248,6 +250,9 @@ class JobOrchestrator final {
     bool acquired_permit = false;
   };
   std::optional<SourceLease> AcquireSourceLease(const Uuid&, EventType, TimeoutPhase);
+  enum class WorkerLeaseRefusal { kServiceFailed, kNotReady, kJobNotFound, kBusy };
+  using WorkerLeaseResult = std::variant<SourceLease, WorkerLeaseRefusal>;
+  [[nodiscard]] WorkerLeaseResult AcquireWorkerReportLease(const Uuid& job_id);
   bool ReturnSourceLease(SourceLease);
   struct SlotState {
     std::size_t index = 0;
@@ -324,6 +329,11 @@ class JobOrchestrator final {
   std::size_t await_attempt_count() const noexcept;
   bool WaitForAwaitAttempts(std::size_t);
   std::optional<Snapshot> SnapshotFor(const Uuid&) const;
+  struct WorkerAckView {
+    Snapshot snapshot;
+    bool acknowledgment_authorized = false;
+  };
+  [[nodiscard]] std::optional<WorkerAckView> SnapshotWithWorkerAck(const Uuid& job_id) const;
   std::vector<TraceRecord> CopyTrace() const;
   std::vector<LogicalJobEvent> CopyJournalAttempts() const;
   std::vector<std::uint64_t> CopyIngressSequences() const;
@@ -356,6 +366,7 @@ class JobOrchestrator final {
   void ReapSupervisorCompletion(std::size_t);
   void DriveSupervisorJob(std::size_t);
   IngressResult SubmitSupervisorInput(RawCandidateEvent, std::optional<IngressCode>);
+  IngressResult SubmitWorkerReport(SourceLease, RawCandidateEvent&&) noexcept;
   void ParkSupervisorJob(std::size_t, const Uuid&);
   void StopProducers() const noexcept;
   bool JoinSupervisor(bool wait) noexcept;
@@ -391,10 +402,14 @@ class CallbackHandle final {
   CallbackHandle() = default;
   [[nodiscard]] IngressResult Invoke(const RawCandidateEvent&) const;
   [[nodiscard]] IngressResult Invoke(RawCandidateEvent&&) const noexcept;
+  [[nodiscard]] IngressResult InvokeWorkerReport(JobOrchestrator::SourceLease,
+                                                 RawCandidateEvent&&) const noexcept;
   [[nodiscard]] bool HoldLease() const;
   [[nodiscard]] bool ReleaseLease() const;
 
  private:
+  IngressResult InvokeImpl(RawCandidateEvent&&,
+                           std::optional<JobOrchestrator::SourceLease>) const noexcept;
   struct Control;
   explicit CallbackHandle(std::shared_ptr<Control> control) : control_(std::move(control)) {}
   std::shared_ptr<Control> control_;
