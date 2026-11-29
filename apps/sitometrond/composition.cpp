@@ -757,17 +757,21 @@ bool Phase1Composition::Start(std::string& error) {
     impl_->server = std::make_unique<http::Server>(impl_->config.http, *impl_->backend);
     std::optional<std::string> worker_endpoint;
     if (worker_options) {
-      // Reserve the REST endpoint before automatic Worker port allocation. Neither accepts yet.
-      (void)impl_->worker_hook.Visit("before_rest_bind");
-      if (!impl_->server->Bind(error)) {
-        Stop();
-        return false;
-      }
       impl_->worker_backend = MakeWorkerBackend(*impl_->orchestrator, impl_->worker_hook);
       impl_->worker_server =
           std::make_unique<http::Server>(*worker_options, *impl_->worker_backend);
       http::ServerAccess::InstallWorkerHook(*impl_->worker_server, impl_->worker_hook);
-      if (!impl_->worker_server->Bind(error)) {
+      const auto bind_rest = [&] {
+        (void)impl_->worker_hook.Visit("before_rest_bind");
+        return impl_->server->Bind(error);
+      };
+      // A fixed endpoint must be reserved before the other listener asks for a free port.
+      // When both requests are fixed or both are automatic, reserve REST first as before.
+      const bool worker_first =
+          impl_->config.http.listen_port == 0 && worker_options->listen_port != 0;
+      const bool bound = worker_first ? impl_->worker_server->Bind(error) && bind_rest()
+                                      : bind_rest() && impl_->worker_server->Bind(error);
+      if (!bound) {
         Stop();
         return false;
       }
