@@ -206,7 +206,7 @@ void TerminalTransients(std::string_view outcome) {
     if (first == First::kPostReadFailed) {
       const auto port = fixture.worker_port;
       fixture.Stop();
-      Fixture restored(replay.path(), 4, port);
+      Fixture restored(replay.path(), {.port = port});
       NoWriterChange(restored, [&] { Ack(restored.Report(outcome), false); });
     }
   }
@@ -250,7 +250,7 @@ void OutcomeRecordedThenAcknowledged() {
     const auto port = fixture.worker_port;
     fixture.Stop();
     for (const bool committed : {false, true}) {
-      Fixture restored(committed ? after_terminal.path() : before_terminal.path(), 4, port);
+      Fixture restored(committed ? after_terminal.path() : before_terminal.path(), {.port = port});
       Require(restored.writer->ack_authorization_count() == 0,
               "replay dispatched a post-sync acknowledgment effect");
       NoWriterChange(restored, [&] { Ack(restored.Report(outcome), committed); });

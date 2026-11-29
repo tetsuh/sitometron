@@ -4,7 +4,7 @@
 void JobNotResident() {
   {
     proc::Directory dir;
-    Fixture fixture(dir.path(), 1);
+    Fixture fixture(dir.path(), {.capacity = 1});
     const auto absent = [&] {
       NoWriterChange(fixture, [&] {
         for (const auto report : {"", "completed", "failed"})
@@ -21,7 +21,7 @@ void JobNotResident() {
   }
   for (const auto mode : {"claim", "commit_after_refusal", "retired", "latch_after_retirement"}) {
     proc::Directory dir;
-    Fixture fixture(dir.path(), 1);
+    Fixture fixture(dir.path(), {.capacity = 1});
     fixture.Prepare();
     Running(fixture.Report());
     fixture.worker_hooks.Arm(k_after_snapshot);
@@ -70,7 +70,7 @@ void JobNotResident() {
     proc::Directory dir;
     const bool full = std::string_view(mode) == "normal_full";
     const bool disposed = std::string_view(mode) == "disposed";
-    Fixture fixture(dir.path(), 1, 0, true, full ? 1 : 4);
+    Fixture fixture(dir.path(), {.capacity = 1, .normal_capacity = full ? 1U : 4U});
     fixture.Prepare();
     Error(fixture.Report("completed"), 409, "worker", "running_not_reported");
     fixture.worker_hooks.Arm(k_after_snapshot);
@@ -147,7 +147,7 @@ void NotReadyAndBusy() {
     if (binding) Ack(fixture.Report("completed"), false);
     const auto port = fixture.worker_port;
     fixture.Stop();
-    Fixture restored(dir.path(), 4, port);
+    Fixture restored(dir.path(), {.port = port});
     Require(!restored.writer->ready() && restored.writer->unresolved().size() == 1,
             "unresolved restart did not close admission");
     const auto before = restored.Counts();
@@ -180,13 +180,13 @@ void NotReadyAndBusy() {
       Completed(fixture, exit);
     }
     fixture.Stop();
-    Fixture restored(checkpoint.path(), 4, port);
+    Fixture restored(checkpoint.path(), {.port = port});
     NoWriterChange(restored,
                    [&] { Error(restored.Report("completed"), 409, "worker", "process_exited"); });
   }
   {
     proc::Directory dir;
-    Fixture fixture(dir.path(), 4, 0, true, 1);
+    Fixture fixture(dir.path(), {.normal_capacity = 1});
     fixture.Prepare();
     Error(fixture.Report("completed"), 409, "worker", "running_not_reported");
     retired::Hold occupying(*fixture.writer, internal::WriterPhase::kBeforeDequeue);
@@ -217,7 +217,7 @@ void NotReadyAndBusy() {
     if (failure == core::LogicalCommitResult::kOutcomeUnknown) {
       const auto port = fixture.worker_port;
       fixture.Stop();
-      Fixture restored(dir.path(), 4, port);
+      Fixture restored(dir.path(), {.port = port});
       NoWriterChange(restored, [&] { Ack(restored.Report("completed"), false); });
     }
   }
@@ -366,7 +366,7 @@ void ErrorEnvelopeAndCodes() {
   expect("completed", 409, "worker", "process_exited");
   {
     proc::Directory service_dir;
-    Fixture service(service_dir.path(), 4, 0, true, 1);
+    Fixture service(service_dir.path(), {.normal_capacity = 1});
     service.Prepare();
     retired::Hold hold(*service.writer, internal::WriterPhase::kBeforeDequeue);
     const auto busy = SubmitHeld(service, retired::Create(2), hold);

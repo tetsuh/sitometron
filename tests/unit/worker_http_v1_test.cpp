@@ -45,8 +45,8 @@ namespace http = sitometron::http;
 using worker::Json;
 using worker::Tcp;
 
-void Require(bool condition, std::string message) {
-  if (!condition) throw std::runtime_error(std::move(message));
+void Require(bool condition, const std::string& message) {
+  if (!condition) throw std::runtime_error(message);
 }
 
 std::string Text(const std::filesystem::path& path) {
@@ -110,7 +110,7 @@ std::string ReadClose(Tcp::socket& socket) {
   return bytes;
 }
 
-Response Wire(Tcp::endpoint endpoint, std::string_view request) {
+Response Wire(const Tcp::endpoint& endpoint, std::string_view request) {
   worker::asio::io_context context;
   Tcp::socket socket(context);
   socket.connect(endpoint);
@@ -118,12 +118,11 @@ Response Wire(Tcp::endpoint endpoint, std::string_view request) {
   return Decode(ReadClose(socket));
 }
 
-bool Connects(Tcp::endpoint endpoint) {
+bool Connects(const Tcp::endpoint& endpoint) {
   worker::asio::io_context context;
   Tcp::socket socket(context);
   boost::system::error_code ec;
-  socket.connect(endpoint, ec);
-  return !ec;
+  return !socket.connect(endpoint, ec);
 }
 
 std::string Path(std::string_view route, const core::Uuid& job = retired::Job(1)) {
@@ -319,20 +318,26 @@ class Journal final : public core::JobJournalPort {
   std::vector<core::LogicalJobEvent> records_;
 };
 
+struct FixtureOptions {
+  std::size_t capacity = 4;
+  std::uint16_t port = 0;
+  bool with_worker = true;
+  std::size_t normal_capacity = 4;
+};
+
 class Fixture final {
  public:
-  Fixture(const std::filesystem::path& directory, std::size_t capacity = 4, std::uint16_t port = 0,
-          bool with_worker = true, std::size_t normal = 4) {
+  explicit Fixture(const std::filesystem::path& directory, FixtureOptions settings = {}) {
     std::filesystem::create_directories(directory);
     const auto path = Text(directory);
-    const auto replay =
-        journal::ReplayJournal(journal::SystemFileSystem(), path, journal::ReplayOptions{capacity});
+    const auto replay = journal::ReplayJournal(journal::SystemFileSystem(), path,
+                                               journal::ReplayOptions{settings.capacity});
     Require(replay.status == journal::ReplayStatus::kReplayed,
             "fixture could not replay its Journal: " + replay.detail);
     journal_ = std::make_unique<Journal>(path);
     internal::Config config;
-    config.max_jobs = capacity;
-    config.normal_capacity = normal;
+    config.max_jobs = settings.capacity;
+    config.normal_capacity = settings.normal_capacity;
     config.trace_capacity = 1024;
     config.completion_capacity = 128;
     config.handoff_capacity = 4;
@@ -345,9 +350,10 @@ class Fixture final {
     config.unresolved_jobs = replay.unresolved;
     config.ports = {&clock_, journal_.get(), &effects_, &effects_, &identity_};
     writer = std::make_unique<internal::JobOrchestrator>(config);
-    rest = daemon::MakeJobBackend(*writer, capacity, replay.jobs, std::vector<std::string>{"app"});
-    options.http.listen_port = port;
-    if (with_worker) {
+    rest = daemon::MakeJobBackend(*writer, settings.capacity, replay.jobs,
+                                  std::vector<std::string>{"app"});
+    options.http.listen_port = settings.port;
+    if (settings.with_worker) {
       auto [owner, bound_port] = StartWorker(options, *writer, *rest, worker_hooks);
       listener_ = std::move(owner);
       worker_port = bound_port;
@@ -386,21 +392,23 @@ class Fixture final {
     plan.Running(job);
     Commit(plan.inputs.at(3));
   }
-  void Finalize(std::string outcome = "succeeded", unsigned job = 1) {
+  void Finalize(const std::string& outcome = "succeeded", unsigned job = 1) {
     const auto data = Json{{"session_id", retired::Job(job).value}}.dump();
     Commit(retired::Event(job, "session_retain_requested", data));
     Commit(retired::Event(job, "session_retained", data));
     Commit(retired::Event(job, "finalization_completed"));
     Commit(retired::Terminal(job, outcome));
   }
-  void Close(std::string outcome = "failed", unsigned job = 1) {
+  void Close(const std::string& outcome = "failed", unsigned job = 1) {
     Commit(retired::Exit(job));
-    Finalize(std::move(outcome), job);
+    Finalize(outcome, job);
     Commit(retired::Release(job));
     Commit(retired::Cleanup(job));
   }
   core::Snapshot Snapshot(unsigned job = 1) const {
-    return writer->SnapshotFor(retired::Job(job)).value();
+    auto snapshot = writer->SnapshotFor(retired::Job(job));
+    if (!snapshot) throw std::bad_optional_access{};
+    return std::move(*snapshot);
   }
   std::size_t Records(core::EventType type) const {
     const auto records = journal_->Records();

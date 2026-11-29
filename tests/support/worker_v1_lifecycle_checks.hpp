@@ -263,19 +263,19 @@ void RepetitionAnsweredFromBinding() {
             "latched service disturbed authorized read");
     fixture.Stop();
     {
-      Fixture restarted(live_dir.path(), 4, port);
+      Fixture restarted(live_dir.path(), {.port = port});
       Require(restarted.worker_port == port && !restarted.Snapshot().process_exit_confirmed,
               "restart failed to restore the same fixed endpoint or unconfirmed process");
       NoWriterChange(restarted, [&] { Ack(restarted.Report(outcome), true); });
     }
     {
-      Fixture moved(other_dir.path(), 4, changed);
+      Fixture moved(other_dir.path(), {.port = changed});
       Require(changed != port && moved.worker_port == changed &&
                   moved.Snapshot().pending_worker_event_ack && !Connects(Local(port)),
               "restarted daemon unexpectedly answered at the old endpoint");
     }
     {
-      Fixture off(off_dir.path(), 4, 0, false);
+      Fixture off(off_dir.path(), {.with_worker = false});
       Require(off.Snapshot().pending_worker_event_ack && !Connects(Local(port)),
               "an absent listener changed the restored binding or reopened the old endpoint");
     }
@@ -300,7 +300,7 @@ void ConflictingReportRefused() {
     refuse(fixture);
     const auto port = fixture.worker_port;
     fixture.Stop();
-    Fixture restarted(directory.path(), 4, port);
+    Fixture restarted(directory.path(), {.port = port});
     refuse(restarted);
   }
 }
@@ -343,7 +343,7 @@ void ReportAfterExitRefused() {
     refuse(fixture);
     const auto port = fixture.worker_port;
     fixture.Stop();
-    Fixture restored(directory.path(), 4, port);
+    Fixture restored(directory.path(), {.port = port});
     Require(restored.writer->ready(), "resolved exit fixture should not block restart admission");
     refuse(restored);
   }
@@ -353,7 +353,7 @@ void ReportAfterExitRefused() {
     proc::Directory directory;
     const bool ok = std::string_view(mode) == "record_late";
     const bool dispose = std::string_view(mode) == "disposed_before_dequeue";
-    Fixture fixture(directory.path(), ok ? 1 : 4);
+    Fixture fixture(directory.path(), {.capacity = ok ? 1U : 4U});
     fixture.Prepare();
     Running(fixture.Report());
     fixture.worker_hooks.Arm(k_after_snapshot);
