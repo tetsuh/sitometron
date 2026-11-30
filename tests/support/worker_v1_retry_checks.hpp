@@ -99,8 +99,7 @@ void IncompleteClientRequest() {
         expired = frame_checked.load(std::memory_order_acquire);
         return expired;
       },
-      worker::Upload::kAwaitControlledExpiry, worker::DeadlineMode::kControlled,
-      "scripted short-upload fixture attempt");
+      worker::Upload::kAwaitControlledExpiry, worker::DeadlineMode::kControlled);
   bool incomplete = false;
   try {
     (void)peer.get();
@@ -149,8 +148,7 @@ void ClientScript(const std::vector<ClientStep>& steps, worker::Finished wanted,
                 expiry_called = true;
                 return true;
               },
-              worker::Upload::kHalfClose, worker::DeadlineMode::kControlled,
-              "scripted Worker retry fixture attempt");
+              worker::Upload::kHalfClose, worker::DeadlineMode::kControlled);
         }();
         Require(peer.get() == expected,
                 "the test Worker did not resend the identical request bytes");
@@ -293,8 +291,7 @@ worker::Reply InterruptedInterim(Fixture& fixture, std::string_view outcome) {
   const auto reply = worker::ExchangeBytes(
       endpoint, report.Request(endpoint.authority),
       [](worker::Wait point) { return point == worker::Wait::kHeaderAfterInterim; },
-      worker::Upload::kExpectContinueThenClose, worker::DeadlineMode::kControlled,
-      "live interim-only Worker fixture attempt");
+      worker::Upload::kExpectContinueThenClose, worker::DeadlineMode::kControlled);
   Require(reply.status == 0, "recorded binding did not end after interim-only close");
   return reply;
 }

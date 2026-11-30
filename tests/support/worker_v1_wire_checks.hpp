@@ -310,9 +310,8 @@ std::string EffectiveDescription(const Json& root, Json value) {
 }
 
 std::set<std::string> ErrorLabels(std::string_view description) {
-  // Capture the complete domain/code token, including suffixes that must be rejected rather
-  // than silently truncating the expected label at its prefix.
-  const std::regex label_pattern(R"(\b[a-z][a-z0-9_]*/[a-z][a-z0-9_]*(?:[.+/-][A-Za-z0-9_]+)*)");
+  // Capture every complete candidate token around a slash before comparing the closed label set.
+  const std::regex label_pattern(R"(\b[A-Za-z0-9_.+-]+(?:/[A-Za-z0-9_.+-]+)+\b)");
   const std::string text(description);
   std::set<std::string> labels;
   for (auto match = std::sregex_iterator(text.begin(), text.end(), label_pattern);
@@ -595,6 +594,13 @@ void CheckWorkerInstances(const Json& root, const Json& schema, const WorkerSche
   }
 }
 
+void CheckOpenApiVersion(const Json& doc) {
+  Require(doc.contains("openapi") && doc.at("openapi").is_string() &&
+              std::regex_match(doc.at("openapi").get_ref<const std::string&>(),
+                               std::regex(R"(^3\.1\.[0-9]+$)")),
+          "Worker OpenAPI version must be 3.1.<numeric patch>");
+}
+
 void CheckOpenApiRoot(const Json& doc) {
   Require(!doc.contains("security"), "Worker OpenAPI root must not declare security");
   constexpr std::string_view k_dialect = "https://spec.openapis.org/oas/3.1/dialect/base";
@@ -655,7 +661,24 @@ void OpenApiContract() {
       std::filesystem::path(SITOMETRON_TEST_SOURCE_DIR) / "schemas/openapi/worker-v1.openapi.json";
   Require(std::filesystem::is_regular_file(path), "Worker HTTP v1 OpenAPI document does not exist");
   const auto doc = ReadJson(path);
-  Require(doc.at("openapi").get<std::string>().starts_with("3.1."), "expected OpenAPI 3.1");
+  CheckOpenApiVersion(doc);
+  const auto expected_label = std::set<std::string>{"request/malformed_request"};
+  for (const auto candidate :
+       {"request/malformed_requestV2", "service/EXTENDED", "SERVICE/extended"}) {
+    ExpectFailure(
+        [&] {
+          Require(
+              ErrorLabels("request/malformed_request " + std::string(candidate)) == expected_label,
+              "OpenAPI error-label candidate was truncated or case-folded");
+        },
+        std::string("OpenAPI whole-token negative control: ") + candidate);
+  }
+  for (const auto invalid : {"3.1", "3.1.x", "3.2.0"}) {
+    auto mutation = doc;
+    mutation["openapi"] = invalid;
+    ExpectFailure([&] { CheckOpenApiVersion(mutation); },
+                  std::string("OpenAPI version negative control: ") + invalid);
+  }
   CheckOpenApiRoot(doc);
   OpenApiDescriptionNegativeControls(doc);
   auto security_mutation = doc;
