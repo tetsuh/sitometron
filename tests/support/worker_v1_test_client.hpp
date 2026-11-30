@@ -118,7 +118,8 @@ class ReplyParser final : public http::basic_parser<false> {
 };
 
 enum class Wait { kFirstHeader, kHeaderAfterInterim, kBody };
-// A supplied callback is the only deadline source for that fixture attempt. CTest bounds hangs.
+// The callback can inject a deterministic early expiry; every attempt also has a finite liveness
+// deadline so an unresponsive peer cannot rely on the CTest timeout.
 using ExpireAt = std::function<bool(Wait)>;
 enum class Upload { kKeepOpen, kHalfClose };
 inline constexpr auto k_attempt_deadline = std::chrono::seconds(5);
@@ -173,17 +174,14 @@ inline Reply ExchangeBytes(const Endpoint& endpoint, std::string_view request,
                            const ExpireAt& expire, Upload upload) {
   asio::io_context io;
   Tcp::socket socket(io);
-  std::optional<asio::steady_timer> timer;
-  if (!expire) {
-    timer.emplace(io, k_attempt_deadline);
-    timer->async_wait([&](const boost::system::error_code& ec) {
-      if (!ec) EndAttempt(socket);
-    });
-  }
+  asio::steady_timer timer(io, k_attempt_deadline);
+  timer.async_wait([&](const boost::system::error_code& ec) {
+    if (!ec) EndAttempt(socket);
+  });
   Reply answer;
   asio::co_spawn(io, ExchangeOnce(socket, endpoint, request, expire, upload),
                  [&](std::exception_ptr error, Reply reply) {
-                   if (timer) (void)timer->cancel();
+                   (void)timer.cancel();
                    if (error) std::rethrow_exception(error);
                    answer = std::move(reply);
                  });

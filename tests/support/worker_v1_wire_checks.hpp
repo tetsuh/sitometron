@@ -281,7 +281,7 @@ std::string EffectiveDescription(const Json& root, Json value) {
 }
 
 std::set<std::string> ErrorLabels(std::string_view description) {
-  const std::regex label_pattern(R"(\b[a-z][a-z0-9_]*/[a-z][a-z0-9_]*\b)");
+  const std::regex label_pattern(R"(\b[a-z][a-z0-9_]*/[a-z][a-z0-9_]*(?:[-/][a-z0-9_]+)*)");
   const std::string text(description);
   std::set<std::string> labels;
   for (auto match = std::sregex_iterator(text.begin(), text.end(), label_pattern);
@@ -624,6 +624,27 @@ void OpenApiContract() {
                  : std::set<std::string>{"operationId", "parameters", "requestBody", "responses",
                                          "summary"};
     Require(ObjectKeys(operation) == operation_keys, "Worker operation has an unexpected keyword");
+    const auto check_operation_strings = [&](const Json& candidate) {
+      for (const auto field : {"summary", "operationId"})
+        Require(candidate.at(field).is_string(),
+                "Worker operation " + std::string(field) + " must be a string");
+      if (terminal)
+        Require(candidate.at("description").is_string(),
+                "Worker operation description must be a string");
+    };
+    check_operation_strings(operation);
+    for (const auto field : {"summary", "operationId"}) {
+      auto mutation = operation;
+      mutation[field] = 1;
+      ExpectFailure([&] { check_operation_strings(mutation); },
+                    std::string("operation string negative control: ") + field);
+    }
+    if (terminal) {
+      auto mutation = operation;
+      mutation["description"] = 1;
+      ExpectFailure([&] { check_operation_strings(mutation); },
+                    "operation string negative control: description");
+    }
     const auto path_ref = WorkerPathParameter(doc, item, operation);
     CheckRequestLanguage(doc, WorkerLayers(doc, path_ref), job_language, "job_id");
     CheckWorkerInstances(doc, path_ref,
@@ -729,6 +750,28 @@ void OpenApiContract() {
                       "local response description accepted an unexpected error label");
             },
             "local-description negative control");
+        for (const auto suffix : {"-extra", "/v2"}) {
+          auto base_token_mutation = doc;
+          base_token_mutation["components"]["responses"]["BadRequest"]["description"] =
+              base_token_mutation["components"]["responses"]["BadRequest"]["description"]
+                  .get<std::string>() +
+              " request/malformed_request" + suffix;
+          ExpectFailure(
+              [&] {
+                Require(ErrorLabels(EffectiveDescription(base_token_mutation, answer_entry)) ==
+                            expected,
+                        "base response description accepted an extended error label token");
+              },
+              std::string("base-label-token negative control: ") + suffix);
+          auto local_token_mutation = answer_entry;
+          local_token_mutation["description"] = description + " request/malformed_request" + suffix;
+          ExpectFailure(
+              [&] {
+                Require(ErrorLabels(EffectiveDescription(doc, local_token_mutation)) == expected,
+                        "local response description accepted an extended error label token");
+              },
+              std::string("local-label-token negative control: ") + suffix);
+        }
       }
       const auto route_status = std::string(terminal ? "outcome " : "running ") + status;
       Require(documented == expected, route_status + " declares an incorrect literal error set");
@@ -762,6 +805,24 @@ void OpenApiContract() {
         Require(ObjectKeys(headers) == std::set<std::string>{"Allow"},
                 "Worker 405 must declare the Allow header");
         const auto allow = Deref(doc, headers.at("Allow"));
+        Require(ObjectKeys(allow) == std::set<std::string>{"required", "schema"},
+                "Worker 405 Allow Header Object must contain only required and schema");
+        auto allow_mutation = allow;
+        allow_mutation["content"] = Json::object();
+        ExpectFailure(
+            [&] {
+              Require(ObjectKeys(allow_mutation) == std::set<std::string>{"required", "schema"},
+                      "Worker 405 Allow Header Object must contain only required and schema");
+            },
+            "Allow Header Object negative control: content");
+        allow_mutation = allow;
+        allow_mutation["unexpected"] = true;
+        ExpectFailure(
+            [&] {
+              Require(ObjectKeys(allow_mutation) == std::set<std::string>{"required", "schema"},
+                      "Worker 405 Allow Header Object must contain only required and schema");
+            },
+            "Allow Header Object negative control: keyword");
         Require(allow.at("required") == true, "Worker 405 Allow header must be required");
         const auto allow_ref = allow.at("schema");
         const auto allow_schema = Deref(doc, allow_ref);
@@ -771,10 +832,20 @@ void OpenApiContract() {
       }
     }
     if (!terminal) {
+      const auto success = Deref(doc, answers.at("204"));
+      const auto check_success_description = [](const Json& answer) {
+        Require(answer.at("description").is_string(),
+                "Worker success response description must be a string");
+      };
       Require(ObjectKeys(answers.at("204")) == std::set<std::string>{"description"} &&
-                  !Deref(doc, answers.at("204")).contains("content") && !answers.contains("200") &&
+                  !success.contains("content") && !answers.contains("200") &&
                   !answers.contains("202"),
               "running success must be a bodyless 204");
+      check_success_description(success);
+      auto mutation = success;
+      mutation["description"] = 1;
+      ExpectFailure([&] { check_success_description(mutation); },
+                    "204 description negative control");
     } else {
       Require(!answers.contains("204"), "outcome must not advertise 204");
       for (const bool acknowledged : {false, true}) {
@@ -784,6 +855,16 @@ void OpenApiContract() {
         const auto answer = Deref(doc, answer_entry);
         Require(ObjectKeys(answer) == std::set<std::string>{"content", "description"},
                 "Worker acknowledgment response has an unexpected keyword");
+        Require(answer.at("description").is_string(),
+                "Worker success response description must be a string");
+        auto description_mutation = answer;
+        description_mutation["description"] = 1;
+        ExpectFailure(
+            [&] {
+              Require(description_mutation.at("description").is_string(),
+                      "Worker success response description must be a string");
+            },
+            acknowledged ? "200 description negative control" : "202 description negative control");
         const auto ack_ref = JsonContentSchema(answer);
         const auto value = Deref(doc, ack_ref);
         const auto ack = Deref(doc, value.at("properties").at("acknowledged"));
