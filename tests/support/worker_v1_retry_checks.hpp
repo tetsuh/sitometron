@@ -275,6 +275,72 @@ void ClientRetries() {
   ClientScript({pending, retry(503, "code_from_later_version"),
                 retry(500, "code_from_later_version"), retry(408, "code_from_later_version"), ack},
                worker::Finished::kAcknowledged);
+  ClientScript({pending, {std::string(k_continue), worker::Wait::kHeaderAfterInterim, 0}, ack},
+               worker::Finished::kAcknowledged);
+}
+
+Response InterruptedInterim(Fixture& fixture, std::string_view outcome) {
+  worker::asio::io_context context;
+  Tcp::socket socket(context);
+  socket.connect(Local(fixture.worker_port));
+  const auto report =
+      worker::Report{retired::Job(1).value, retired::Worker(1).value, std::string(outcome)};
+  auto request = report.Request("127.0.0.1:" + std::to_string(fixture.worker_port));
+  const auto split = request.find("\r\n\r\n");
+  Require(split != std::string::npos, "interim retry request omitted its header terminator");
+  request.insert(split, "\r\nExpect: 100-continue");
+  const auto header_end = request.find("\r\n\r\n");
+  Write(socket, request.substr(0, header_end + 4));
+  std::string interim;
+  worker::asio::read_until(socket, worker::asio::dynamic_buffer(interim), "\r\n\r\n");
+  Require(interim == k_continue, "recorded binding did not issue only 100 Continue");
+  boost::system::error_code ignored;
+  socket.close(ignored);
+  return {};
+}
+
+void RecordedThenInterim(std::string_view outcome) {
+  proc::Directory directory;
+  Fixture fixture(directory.path());
+  fixture.Prepare();
+  Running(fixture.Report());
+  const auto recorded = fixture.Report(outcome);
+  Ack(recorded, false);
+  const auto binding_counts = fixture.Counts();
+  unsigned attempts = 0;
+  const auto state = outcome == "failed" ? "failed" : "succeeded";
+  const auto terminal =
+      worker::Report{retired::Job(1).value, retired::Worker(1).value, std::string(outcome)};
+  const auto finished = worker::Run(
+      terminal, true,
+      [&](const worker::Report& report) {
+        if (report.outcome.empty()) return worker::Reply{204, {}};
+        Require(report == terminal, "interim retry changed the report identity");
+        ++attempts;
+        if (attempts == 1) {
+          const auto response = fixture.Report(outcome);
+          Ack(response, false);
+          Require(fixture.Counts() == binding_counts, "recorded 202 response changed writer state");
+          return ClientReply(response);
+        }
+        if (attempts == 2) {
+          const auto response = InterruptedInterim(fixture, outcome);
+          Require(response.status == 0 && fixture.Counts() == binding_counts,
+                  "interim-only retry entered ingress or changed the Journal");
+          return ClientReply(response);
+        }
+        fixture.Finalize(state);
+        const auto acknowledged = fixture.Report(outcome);
+        Ack(acknowledged, true);
+        return ClientReply(acknowledged);
+      },
+      [] { return false; }, [] { return false; });
+  Require(finished == worker::Finished::kAcknowledged && attempts == 3,
+          "interim-only binding retry did not reach the released acknowledgment");
+  Require(
+      fixture.Records(core::EventType::kWorkerCompleted) == (outcome == "completed" ? 1U : 0U) &&
+          fixture.Records(core::EventType::kWorkerFailed) == (outcome == "failed" ? 1U : 0U),
+      "interim-only binding retry added a second Worker fact");
 }
 
 void RecordedBeforeTransient(std::string_view outcome) {
@@ -492,7 +558,10 @@ void OutcomeRecordedThenAcknowledged() {
     }
     TerminalTransients(outcome);
   }
-  for (const auto outcome : {"completed", "failed"}) RecordedBeforeTransient(outcome);
+  for (const auto outcome : {"completed", "failed"}) {
+    RecordedBeforeTransient(outcome);
+    RecordedThenInterim(outcome);
+  }
   for (const bool latch : {false, true}) {
     proc::Directory dir;
     Fixture fixture(dir.path());

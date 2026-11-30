@@ -513,36 +513,6 @@ void RealWorkerSendsBeforeExit() {
   composition.Stop();
 }
 
-bool DurableExitAndCleanup(const std::filesystem::path& journal_path, std::string_view job_id) {
-  bool exit_confirmed = false;
-  bool cleanup_recorded = false;
-  for (const auto& file : std::filesystem::directory_iterator(journal_path)) {
-    if (file.path().extension() != ".ndjson") continue;
-    std::ifstream input(file.path(), std::ios::binary);
-    std::string line;
-    while (std::getline(input, line)) {
-      try {
-        const auto record = Json::parse(line);
-        if (record.value("job_id", "") != job_id) continue;
-        const auto type = record.value("event_type", "");
-        exit_confirmed |= type == "process_exit_confirmed";
-        cleanup_recorded |=
-            type == "cleanup_status_recorded" && record.at("payload").at("status") == "completed";
-      } catch (const Json::exception&) {
-        // The active segment can be observed while its next record is being written.
-      }
-    }
-  }
-  return exit_confirmed && cleanup_recorded;
-}
-
-void WaitForDurableExitAndCleanup(const std::filesystem::path& journal_path,
-                                  std::string_view job_id) {
-  // CTest supplies the hang guard; progress is the durable Journal observation, not elapsed time.
-  while (!DurableExitAndCleanup(journal_path, job_id)) {
-  }
-}
-
 void RealEntrypointWorkerJobSucceeds() {
 #ifndef SITOMETRON_DAEMON_EXECUTABLE
   throw std::runtime_error("real sitometrond executable path was not configured");
@@ -551,9 +521,10 @@ void RealEntrypointWorkerJobSucceeds() {
   ChildFixture fixture("worker-completed", control.port());
   const auto journal_path = Text(fixture.directory.path() / "journal");
   const auto registry_path = Text(fixture.directory.path() / "registry.json");
-  EntrypointProcess daemon(SITOMETRON_DAEMON_EXECUTABLE,
-                           {"--journal", journal_path, "--listen", "127.0.0.1:0", "--worker-listen",
-                            "127.0.0.1:0", "--applications", registry_path});
+  EntrypointProcess daemon(
+      SITOMETRON_DAEMON_EXECUTABLE,
+      {"--journal", journal_path, "--listen", "127.0.0.1:0", "--worker-listen", "127.0.0.1:0",
+       "--applications", registry_path, "--test-worker-commit-signal"});
   const auto rest_port = EntrypointRestPort(daemon.ReadStartupLine());
   const auto created =
       Wire(Local(rest_port), Request("POST", "/v1/jobs", R"({"application_id":"worker-fixture"})"));
@@ -564,7 +535,10 @@ void RealEntrypointWorkerJobSucceeds() {
   const auto observed = ReadJson(fixture.ReportPath());
   Require(observed.at("worker_acknowledged") == true,
           "real sitometrond Worker did not report its acknowledgment");
-  WaitForDurableExitAndCleanup(fixture.directory.path() / "journal", id);
+  std::string commit_signal;
+  do {
+    commit_signal = daemon.ReadStartupLine();
+  } while (commit_signal != "worker commit synchronized");
   const auto read = Wire(Local(rest_port), Request("GET", "/v1/jobs/" + id));
   Status(read, 200, "real sitometrond Worker Job read");
   const auto view = Json::parse(read.body);

@@ -190,9 +190,9 @@ class Hooks final {
     return static_cast<Hooks*>(ctx)->OnPoint(point);
   }
   void AfterBind(std::function<void()> action) { after_bind_ = std::move(action); }
-  void Arm(std::string_view point, bool result = true) {
+  void Arm(std::string_view point, bool result = true, bool repeat = false) {
     std::lock_guard lock(mutex_);
-    slots_[std::string(point)] = Slot{false, false, result};
+    slots_[std::string(point)] = Slot{false, false, result, repeat};
     finished_ = false;
   }
   bool Wait(std::string_view point) {
@@ -222,13 +222,15 @@ class Hooks final {
     bool entered;
     bool release;
     bool result;
+    bool repeat;
   };
   bool OnPoint(std::string_view point) {
     if (point == "fixture_worker_bound" && after_bind_) std::exchange(after_bind_, {})();
     std::unique_lock lock(mutex_);
     const auto it = slots_.find(point);
-    if (it == slots_.end() || it->second.entered) return true;
+    if (it == slots_.end()) return true;
     auto& slot = it->second;
+    if (slot.entered) return slot.repeat ? slot.result : true;
     slot.entered = true;
     changed_.notify_all();
     changed_.wait(lock, [&] { return slot.release; });

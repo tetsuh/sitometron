@@ -1987,6 +1987,8 @@ struct JobOrchestrator::Impl {
       cv.notify_all();
     }
     PublishPrepared(*resident, inactive, trace_cursor);  // SnapshotActivated.
+    if (config.ports.after_event_installed != nullptr)
+      config.ports.after_event_installed(config.ports.context, event);
     Checkpoint(entry.sequence, WriterPhase::kAfterApply);
     std::size_t trace_source_count = 0;
     if (event.event_type == EventType::kResourcesCommitted ||

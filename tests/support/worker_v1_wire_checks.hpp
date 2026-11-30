@@ -22,8 +22,8 @@ Response WithContinue(Tcp::endpoint endpoint, std::string_view request, bool exp
 }
 
 Response ReceiveTimeout(Fixture& fixture, bool body, std::string_view outcome = {}) {
-  const auto point = body ? "body_receive" : "header_receive";
-  fixture.worker_hooks.Arm(point, false);
+  const auto point = body ? "body_read_some" : "header_read_some";
+  fixture.worker_hooks.Arm(point, false, true);
   const auto path = Path(outcome.empty() ? "running" : "outcome");
   const auto request = Request("POST", path, Body(outcome));
   const auto partial =

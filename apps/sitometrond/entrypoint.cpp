@@ -24,6 +24,12 @@ std::atomic_bool g_stopping{false};
 
 void HandleSignal(int) { g_stopping.store(true); }
 
+bool EmitWorkerCommitSignal(void*, std::string_view point) {
+  if (point == "entrypoint_exit_cleanup_committed")
+    std::cout << "worker commit synchronized\n" << std::flush;
+  return true;
+}
+
 void PrintUsage() {
   std::cout << "usage: sitometrond --journal DIR [options]\n"
                "  --listen ADDRESS:PORT       default 127.0.0.1:8080\n"
@@ -63,6 +69,8 @@ int RunSitometrond(const std::vector<std::string>& args, IdentityFactory factory
       return 0;
     }
     Phase1Composition composition(parsed.config, factory);
+    if (parsed.config.test_worker_commit_signal)
+      composition.SetWorkerHookForTest(nullptr, &EmitWorkerCommitSignal);
     std::string error;
     if (!composition.Start(error)) {
       std::cerr << "error: sitometrond startup failed: " << error << '\n';

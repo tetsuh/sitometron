@@ -2,10 +2,9 @@
 #include <array>
 #include <atomic>
 #include <boost/asio/as_tuple.hpp>
+#include <boost/asio/async_result.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/buffer.hpp>
-#include <boost/asio/cancel_after.hpp>
-#include <boost/asio/cancellation_type.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/error.hpp>
@@ -28,6 +27,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <set>
@@ -1273,13 +1273,61 @@ struct Server::Impl {
 
 namespace {
 
+template <typename Handler>
+class TimedRead final : public std::enable_shared_from_this<TimedRead<Handler>> {
+ public:
+  TimedRead(tcp::socket& socket, asio::mutable_buffer buffer, std::uint64_t timeout_ms,
+            Handler handler)
+      : socket_(socket),
+        buffer_(buffer),
+        timer_(socket.get_executor()),
+        timeout_ms_(timeout_ms),
+        handler_(std::move(handler)) {}
+
+  void Start() {
+    timer_.expires_after(std::chrono::milliseconds(timeout_ms_));
+    const auto self = this->shared_from_this();
+    timer_.async_wait([self](const ErrorCode& error) {
+      if (!error) {
+        ErrorCode ignored;
+        self->socket_.cancel(ignored);
+      }
+    });
+    socket_.async_read_some(buffer_, [self](const ErrorCode& error, std::size_t count) {
+      (void)self->timer_.cancel();
+      self->handler_(error, count);
+    });
+  }
+
+  void Cancel() {
+    ErrorCode ignored;
+    socket_.cancel(ignored);
+  }
+
+ private:
+  tcp::socket& socket_;
+  asio::mutable_buffer buffer_;
+  asio::steady_timer timer_;
+  std::uint64_t timeout_ms_;
+  Handler handler_;
+};
+
 asio::awaitable<std::tuple<ErrorCode, std::size_t>> ReadSome(tcp::socket& socket,
                                                              asio::mutable_buffer buffer,
-                                                             std::uint64_t timeout_ms) {
-  co_return co_await socket.async_read_some(
-      buffer,
-      asio::cancel_after(std::chrono::milliseconds(timeout_ms), asio::cancellation_type::total,
-                         asio::as_tuple(asio::use_awaitable)));
+                                                             std::uint64_t timeout_ms,
+                                                             const WorkerTestHook& hook,
+                                                             std::string_view point) {
+  auto token = asio::as_tuple(asio::use_awaitable);
+  auto result = co_await asio::async_initiate<decltype(token), void(ErrorCode, std::size_t)>(
+      [&socket, buffer, timeout_ms, &hook, point](auto handler) mutable {
+        using Handler = decltype(handler);
+        const auto state =
+            std::make_shared<TimedRead<Handler>>(socket, buffer, timeout_ms, std::move(handler));
+        state->Start();
+        if (!hook.Visit(point)) state->Cancel();
+      },
+      token);
+  co_return result;
 }
 
 asio::awaitable<bool> WriteRaw(tcp::socket& socket, std::string_view bytes) {
@@ -1338,7 +1386,6 @@ asio::awaitable<HeaderRead> ReadHeader(tcp::socket& socket, const Options& optio
   bool head_request_checked = false;
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(options.header_timeout_ms);
-  const bool expire = !hook.Visit("header_receive");
   for (;;) {
     std::size_t leading = 0;
     while (leading < bytes.size()) {
@@ -1389,14 +1436,14 @@ asio::awaitable<HeaderRead> ReadHeader(tcp::socket& socket, const Options& optio
       co_return result;
     }
     const auto now = std::chrono::steady_clock::now();
-    if (expire || now >= deadline) {
+    if (now >= deadline) {
       result.result = HeaderRead::Result::kTimeout;
       co_return result;
     }
     const auto remaining = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
-    auto [error, count] =
-        co_await ReadSome(socket, asio::buffer(buffer), remaining == 0 ? 1 : remaining);
+    auto [error, count] = co_await ReadSome(
+        socket, asio::buffer(buffer), remaining == 0 ? 1 : remaining, hook, "header_read_some");
     if (error == asio::error::operation_aborted) {
       result.result = HeaderRead::Result::kTimeout;
       co_return result;
@@ -1555,7 +1602,7 @@ asio::awaitable<void> HandleConnection(tcp::socket socket, Server::Impl& impl) {
   std::array<char, 4096> buffer{};
   while (body_present && !parser.is_done()) {
     const auto now = std::chrono::steady_clock::now();
-    if (!impl.worker_hook.Visit("body_receive") || now >= body_deadline) {
+    if (now >= body_deadline) {
       (void)co_await WriteResponse(socket,
                                    ErrorResponse(408, "request", "request_timeout",
                                                  "the request body was not received in time"),
@@ -1565,7 +1612,8 @@ asio::awaitable<void> HandleConnection(tcp::socket socket, Server::Impl& impl) {
     const auto remaining = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(body_deadline - now).count());
     auto [error, count] =
-        co_await ReadSome(socket, asio::buffer(buffer), remaining == 0 ? 1 : remaining);
+        co_await ReadSome(socket, asio::buffer(buffer), remaining == 0 ? 1 : remaining,
+                          impl.worker_hook, "body_read_some");
     if (error == asio::error::operation_aborted) {
       (void)co_await WriteResponse(socket,
                                    ErrorResponse(408, "request", "request_timeout",
