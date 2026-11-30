@@ -266,8 +266,7 @@ std::string EffectiveDescription(const Json& root, Json value) {
   std::optional<std::string> override;
   for (int i = 0; i < 16; ++i) {
     if (value.contains("description")) {
-      Require(value.at("description").is_string(),
-              "OpenAPI response description must be a string");
+      Require(value.at("description").is_string(), "OpenAPI response description must be a string");
       if (!override) override = value.at("description").get<std::string>();
     }
     if (!value.contains("$ref")) {

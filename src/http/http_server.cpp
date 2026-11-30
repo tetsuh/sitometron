@@ -1288,14 +1288,13 @@ class TimedRead final : public std::enable_shared_from_this<TimedRead<Handler>> 
   void Start() {
     const auto self = this->shared_from_this();
     socket_.async_read_some(
-        buffer_, asio::cancel_after(timer_, std::chrono::milliseconds(timeout_ms_),
-                                    asio::cancellation_type::total,
-                                    [self](const ErrorCode& error, std::size_t count) {
-                                      const bool queue_expiry =
-                                          !self->hook_.Visit("read_complete_before_expiry");
-                                      self->handler_(error, count);
-                                      if (queue_expiry) self->Expire();
-                                    }));
+        buffer_, asio::cancel_after(
+                     timer_, std::chrono::milliseconds(timeout_ms_), asio::cancellation_type::total,
+                     [self](const ErrorCode& error, std::size_t count) {
+                       const bool queue_expiry = !self->hook_.Visit("read_complete_before_expiry");
+                       self->handler_(error, count);
+                       if (queue_expiry) self->Expire();
+                     }));
   }
 
   void Expire() { (void)timer_.cancel(); }
