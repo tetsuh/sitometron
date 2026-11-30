@@ -280,6 +280,17 @@ std::string EffectiveDescription(const Json& root, Json value) {
   throw std::runtime_error("OpenAPI local reference cycle");
 }
 
+std::set<std::string> ErrorLabels(std::string_view description) {
+  const std::regex label_pattern(R"(\b[a-z][a-z0-9_]*/[a-z][a-z0-9_]*\b)");
+  const std::string text(description);
+  std::set<std::string> labels;
+  for (auto match = std::sregex_iterator(text.begin(), text.end(), label_pattern);
+       match != std::sregex_iterator{}; ++match) {
+    if (match->str() != "application/json") labels.insert(match->str());
+  }
+  return labels;
+}
+
 std::set<std::string> ObjectKeys(const Json& object) {
   Require(object.is_object(), "expected an OpenAPI object");
   std::set<std::string> keys;
@@ -287,11 +298,33 @@ std::set<std::string> ObjectKeys(const Json& object) {
   return keys;
 }
 
+template <typename Function>
+void ExpectFailure(Function&& function, std::string_view label) {
+  try {
+    function();
+  } catch (const std::exception&) {
+    return;
+  }
+  throw std::runtime_error(std::string(label) + " unexpectedly passed");
+}
+
 Json JsonContentSchema(const Json& entry) {
+  const auto keys = ObjectKeys(entry);
+  Require(keys.contains("content") && std::ranges::all_of(keys,
+                                                          [](const std::string& key) {
+                                                            return key == "content" ||
+                                                                   key == "description" ||
+                                                                   key == "headers" ||
+                                                                   key == "required";
+                                                          }),
+          "Worker content entry has an unexpected keyword");
   const auto& content = entry.at("content");
   Require(ObjectKeys(content) == std::set<std::string>{"application/json"},
           "Worker content must declare only application/json");
-  return content.at("application/json").at("schema");
+  const auto& media = content.at("application/json");
+  Require(ObjectKeys(media) == std::set<std::string>{"schema"},
+          "Worker media type must declare only its schema");
+  return media.at("schema");
 }
 
 Json WorkerPathParameter(const Json& root, const Json& path, const Json& operation) {
@@ -302,7 +335,12 @@ Json WorkerPathParameter(const Json& root, const Json& path, const Json& operati
     Require(entries.is_array(), "Worker parameters must be an array");
     std::set<ParameterKey> declared;
     for (const auto& entry : entries) {
+      if (entry.contains("$ref"))
+        Require(ObjectKeys(entry) == std::set<std::string>{"$ref"},
+                "Worker parameter reference has an unexpected sibling");
       auto parameter = Deref(root, entry);
+      Require(ObjectKeys(parameter) == std::set<std::string>{"in", "name", "required", "schema"},
+              "Worker parameter has an unexpected keyword");
       const ParameterKey key{parameter.at("in").get<std::string>(),
                              parameter.at("name").get<std::string>()};
       Require(declared.insert(key).second, "duplicate Worker parameter at one level");
@@ -556,7 +594,6 @@ void OpenApiContract() {
       {"503", "service/service_failed"},
       {"503", "service/not_ready"},
       {"503", "service/busy"}};
-  const std::regex error_label(R"(\b[a-z][a-z0-9_]*/[a-z][a-z0-9_]*\b)");
   const Json job_language{
       {"type", "string"},
       {"pattern", "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}};
@@ -578,10 +615,15 @@ void OpenApiContract() {
     // miss fields supplied by a reference. Schema Object references remain supported.
     Require(item.is_object() && !item.contains("$ref"),
             "Worker Path Item references are not supported");
-    for (const auto forbidden : {"get", "put", "head", "delete", "patch", "options", "trace"})
-      Require(!item.contains(forbidden),
-              "non-POST method must not be published for a Worker route");
+    Require(ObjectKeys(item) == std::set<std::string>{"post"},
+            "Worker Path Item has an unexpected keyword");
     const auto& operation = item.at("post");
+    const auto operation_keys =
+        terminal ? std::set<std::string>{"description", "operationId", "parameters",
+                                         "requestBody", "responses",   "summary"}
+                 : std::set<std::string>{"operationId", "parameters", "requestBody", "responses",
+                                         "summary"};
+    Require(ObjectKeys(operation) == operation_keys, "Worker operation has an unexpected keyword");
     const auto path_ref = WorkerPathParameter(doc, item, operation);
     CheckRequestLanguage(doc, WorkerLayers(doc, path_ref), job_language, "job_id");
     CheckWorkerInstances(doc, path_ref,
@@ -590,6 +632,8 @@ void OpenApiContract() {
                            "01890f3e-7b00-7abc-7abc-000000000001", 7}},
                          "job_id");
     const auto request = Deref(doc, operation.at("requestBody"));
+    Require(ObjectKeys(request) == std::set<std::string>{"content", "required"},
+            "Worker request body has an unexpected keyword");
     Require(request.at("required") == true, "Worker request must have a body");
     const auto request_ref = JsonContentSchema(request);
     const auto* const request_label = terminal ? "outcome request" : "running request";
@@ -627,7 +671,19 @@ void OpenApiContract() {
     Require(ObjectKeys(answers) == statuses, "Worker operation declares an incorrect status set");
     for (const auto status : {"400", "404", "405", "408", "409", "413", "414", "415", "422", "431",
                               "500", "501", "503"}) {
-      const auto answer = Deref(doc, answers.at(status));
+      const auto& answer_entry = answers.at(status);
+      if (std::string_view(status) == "405") {
+        Require(ObjectKeys(answer_entry) == std::set<std::string>{"$ref"},
+                "Worker error response reference has an unexpected sibling");
+      } else {
+        Require(ObjectKeys(answer_entry) == std::set<std::string>{"$ref"},
+                "Worker error response reference has an unexpected sibling");
+      }
+      const auto answer = Deref(doc, answer_entry);
+      const auto answer_keys = std::string_view(status) == "405"
+                                   ? std::set<std::string>{"content", "description", "headers"}
+                                   : std::set<std::string>{"content", "description"};
+      Require(ObjectKeys(answer) == answer_keys, "Worker error response has an unexpected keyword");
       const auto error_ref = JsonContentSchema(answer);
       const auto err = Deref(doc, error_ref);
       const auto contents = Deref(doc, err.at("properties").at("error"));
@@ -645,25 +701,34 @@ void OpenApiContract() {
       const auto details = Deref(doc, contents.at("properties").at("details"));
       Require(details.at("type") == "object" && details.at("maxProperties") == 0,
               "Worker error details must be pinned to an empty object");
-      if (std::string_view(status) == "400") {
-        auto local_override = answers.at(status);
-        local_override["description"] = "request/local_override";
-        Require(EffectiveDescription(doc, local_override) == "request/local_override",
-                "OpenAPI local response description was ignored");
-      }
-      const auto description = EffectiveDescription(doc, answers.at(status));
-      std::set<std::string> documented;
-      for (auto match = std::sregex_iterator(description.begin(), description.end(), error_label);
-           match != std::sregex_iterator{}; ++match) {
-        const auto label = match->str();
-        // The 415 description also names the supported media type, not an error label.
-        if (label != "application/json") documented.insert(label);
-      }
+      const auto description = EffectiveDescription(doc, answer_entry);
+      const auto documented = ErrorLabels(description);
       std::set<std::string> expected;
       for (const auto& [expected_status, label] : error_labels) {
         const bool terminal_only =
             label == "worker/running_not_reported" || label == "worker/report_conflict";
         if (status == expected_status && (terminal || !terminal_only)) expected.emplace(label);
+      }
+      if (std::string_view(status) == "400") {
+        auto base_mutation = doc;
+        base_mutation["components"]["responses"]["BadRequest"]["description"] =
+            base_mutation["components"]["responses"]["BadRequest"]["description"]
+                .get<std::string>() +
+            " service/extended";
+        ExpectFailure(
+            [&] {
+              Require(ErrorLabels(EffectiveDescription(base_mutation, answer_entry)) == expected,
+                      "base response description accepted an unexpected error label");
+            },
+            "base-description negative control");
+        auto local_mutation = answer_entry;
+        local_mutation["description"] = description + " service/extended";
+        ExpectFailure(
+            [&] {
+              Require(ErrorLabels(EffectiveDescription(doc, local_mutation)) == expected,
+                      "local response description accepted an unexpected error label");
+            },
+            "local-description negative control");
       }
       const auto route_status = std::string(terminal ? "outcome " : "running ") + status;
       Require(documented == expected, route_status + " declares an incorrect literal error set");
@@ -706,13 +771,19 @@ void OpenApiContract() {
       }
     }
     if (!terminal) {
-      Require(!Deref(doc, answers.at("204")).contains("content") && !answers.contains("200") &&
+      Require(ObjectKeys(answers.at("204")) == std::set<std::string>{"description"} &&
+                  !Deref(doc, answers.at("204")).contains("content") && !answers.contains("200") &&
                   !answers.contains("202"),
               "running success must be a bodyless 204");
     } else {
       Require(!answers.contains("204"), "outcome must not advertise 204");
       for (const bool acknowledged : {false, true}) {
-        const auto answer = Deref(doc, answers.at(acknowledged ? "200" : "202"));
+        const auto& answer_entry = answers.at(acknowledged ? "200" : "202");
+        Require(ObjectKeys(answer_entry) == std::set<std::string>{"$ref"},
+                "Worker acknowledgment response reference has an unexpected sibling");
+        const auto answer = Deref(doc, answer_entry);
+        Require(ObjectKeys(answer) == std::set<std::string>{"content", "description"},
+                "Worker acknowledgment response has an unexpected keyword");
         const auto ack_ref = JsonContentSchema(answer);
         const auto value = Deref(doc, ack_ref);
         const auto ack = Deref(doc, value.at("properties").at("acknowledged"));

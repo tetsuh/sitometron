@@ -511,19 +511,14 @@ ParseResult ParseStartupOptions(const std::vector<std::string>& args) {
       result.error = "unknown or repeated option: " + std::string(flag);
       return result;
     }
-    const bool known_option = flag == "--listen" || flag == "--worker-listen" ||
-                              flag == "--journal" || flag == "--applications" ||
-                              flag == "--cancel-principal" || flag == "--max-jobs" ||
-                              flag == "--target-limit" || flag == "--header-limit" ||
-                              flag == "--body-limit" || flag == "--header-timeout-ms" ||
-                              flag == "--body-timeout-ms" || flag == "--test-worker-commit-signal";
+    const bool known_option =
+        flag == "--listen" || flag == "--worker-listen" || flag == "--journal" ||
+        flag == "--applications" || flag == "--cancel-principal" || flag == "--max-jobs" ||
+        flag == "--target-limit" || flag == "--header-limit" || flag == "--body-limit" ||
+        flag == "--header-timeout-ms" || flag == "--body-timeout-ms";
     if (!known_option) {
       result.error = "unknown option: " + std::string(flag);
       return result;
-    }
-    if (flag == "--test-worker-commit-signal") {
-      result.config.test_worker_commit_signal = true;
-      continue;
     }
     if (index + 1 >= args.size()) {
       result.error = "missing value for " + std::string(flag);
@@ -676,19 +671,7 @@ struct Phase1Composition::Impl {
   std::unique_ptr<http::WorkerBackend> worker_backend;
   std::unique_ptr<http::Server> worker_server;
   http::WorkerTestHook worker_hook;
-  std::atomic_bool exit_event_installed{false};
   bool started = false;
-
-  static void EventInstalled(void* context, const core::LogicalJobEvent& event) noexcept {
-    auto& state = *static_cast<Impl*>(context);
-    if (!state.config.test_worker_commit_signal) return;
-    if (event.event_type == core::EventType::kProcessExitConfirmed) {
-      state.exit_event_installed.store(true, std::memory_order_release);
-    } else if (event.event_type == core::EventType::kCleanupStatusRecorded &&
-               state.exit_event_installed.exchange(false, std::memory_order_acq_rel)) {
-      (void)state.worker_hook.Visit("entrypoint_exit_cleanup_committed");
-    }
-  }
 };
 
 Phase1Composition::Phase1Composition(StartupConfig config, IdentityFactory factory)
@@ -750,7 +733,6 @@ bool Phase1Composition::Start(std::string& error) {
       return false;
     }
     impl_->session.Reset();
-    impl_->exit_event_installed.store(false, std::memory_order_release);
     impl_->runner_gate.Reset(impl_->config.hold_runner_observations_for_test);
     impl_->runner_progress.Reset();
     impl_->runner = std::make_unique<process::RunnerPort>(impl_->config.max_jobs);
@@ -806,7 +788,6 @@ bool Phase1Composition::Start(std::string& error) {
     config.ports = {impl_->clock.get(), impl_->journal.get(), impl_->runner.get(), &impl_->session,
                     impl_->identity.get()};
     config.ports.context = impl_.get();
-    config.ports.after_event_installed = &Impl::EventInstalled;
     impl_->orchestrator = std::make_unique<JobOrchestrator>(config);
     impl_->producer->Start(*impl_->orchestrator);
     std::vector<core::internal::JobLaunchInputs> inputs;

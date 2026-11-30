@@ -67,7 +67,6 @@ struct Ports {
   IdentitySourcePort* identity = nullptr;
   void* context = nullptr;
   void (*set_commit_result)(void*, LogicalCommitResult) noexcept = nullptr;
-  void (*after_event_installed)(void*, const LogicalJobEvent&) noexcept = nullptr;
 };
 enum class WriterPhase {
   kBeforeDequeue,

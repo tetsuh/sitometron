@@ -46,8 +46,6 @@ struct StartupConfig {
   bool hold_supervisor_for_test = false;
   bool hold_runner_observations_for_test = false;
   bool runner_overflow_for_test = false;
-  // Private entrypoint coverage opt-in; production leaves the commit notification disabled.
-  bool test_worker_commit_signal = false;
 };
 
 struct ParseResult {

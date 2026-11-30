@@ -135,6 +135,7 @@ Options are strict: unknown, repeated, missing, or malformed values refuse start
 and bounds are those of Issue #105, plus the registry option implemented by Issue #134:
 
 - `--listen ADDRESS:PORT`: `127.0.0.1:8080`; loopback only, port `0` permits an ephemeral port;
+- `--worker-listen ADDRESS:PORT`: optional loopback-only Worker listener; no default, port `0` permits an ephemeral port;
 - `--journal DIR`: required and has no default;
 - `--applications PATH`: optional UTF-8 JSON registry; absent means no registered Applications.
   PATH uses the same native path encoding as `--journal`; `executable` values are UTF-8.
