@@ -264,8 +264,8 @@ inline std::optional<std::string> NormalizeAckSurrogates(std::string_view text) 
   while (!text.empty()) {
     const char first = text.front();
     if (in_string && escaped && first == 'u' && text.size() >= 5) {
-      const auto value = (hex(text[1]) << 12U) | (hex(text[2]) << 8U) | (hex(text[3]) << 4U) |
-                         hex(text[4]);
+      const auto value =
+          (hex(text[1]) << 12U) | (hex(text[2]) << 8U) | (hex(text[3]) << 4U) | hex(text[4]);
       if (value <= 0xFFFFU && value >= 0xD800U && value <= 0xDFFFU) {
         result.append("uFFFD");
         text.remove_prefix(5);

@@ -13,11 +13,12 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
-#include <cerrno>
-#include <csignal>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#include <cerrno>
+#include <csignal>
 #endif
 
 // Included from worker_http_v1_test.cpp. These checks use the production daemon composition,
@@ -77,9 +78,9 @@ class EntrypointProcess final {
     startup.hStdOutput = write_pipe;
     startup.hStdError = write_pipe;
     PROCESS_INFORMATION process{};
-    const bool created = ::CreateProcessA(
-        executable.c_str(), mutable_command.data(), nullptr, nullptr, TRUE,
-        CREATE_NEW_PROCESS_GROUP, nullptr, nullptr, &startup, &process) != FALSE;
+    const bool created =
+        ::CreateProcessA(executable.c_str(), mutable_command.data(), nullptr, nullptr, TRUE,
+                         CREATE_NEW_PROCESS_GROUP, nullptr, nullptr, &startup, &process) != FALSE;
     (void)::CloseHandle(write_pipe);
     if (!created) {
       (void)::CloseHandle(read_pipe);
@@ -125,6 +126,7 @@ class EntrypointProcess final {
       const auto newline = line.find('\n');
       if (newline != std::string::npos) {
         line.resize(newline);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         return line;
       }
 #ifdef _WIN32
@@ -245,8 +247,8 @@ struct ChildFixture {
       if (input.gcount() > 0) sha.update(buffer.data(), static_cast<std::size_t>(input.gcount()));
     }
     Require(input.eof() && !input.bad(), "could not hash test child");
-    auto argv = Json::array({"--mode", mode, "--control-port", control_port, "--report",
-                              Text(ReportPath())});
+    auto argv = Json::array(
+        {"--mode", mode, "--control-port", control_port, "--report", Text(ReportPath())});
     if (mode.starts_with("worker-")) argv.push_back("--fixture-drives-deadlines");
     const Json data{
         {"schema", "application-registry.v1"},
@@ -519,10 +521,9 @@ void RealEntrypointWorkerJobSucceeds() {
   ChildFixture fixture("worker-completed", control.port());
   const auto journal_path = Text(fixture.directory.path() / "journal");
   const auto registry_path = Text(fixture.directory.path() / "registry.json");
-  EntrypointProcess daemon(
-      SITOMETRON_DAEMON_EXECUTABLE,
-      {"--journal", journal_path, "--listen", "127.0.0.1:0", "--worker-listen", "127.0.0.1:0",
-       "--applications", registry_path});
+  EntrypointProcess daemon(SITOMETRON_DAEMON_EXECUTABLE,
+                           {"--journal", journal_path, "--listen", "127.0.0.1:0", "--worker-listen",
+                            "127.0.0.1:0", "--applications", registry_path});
   const auto rest_port = EntrypointRestPort(daemon.ReadStartupLine());
   const auto created =
       Wire(Local(rest_port), Request("POST", "/v1/jobs", R"({"application_id":"worker-fixture"})"));
@@ -540,8 +541,8 @@ void RealEntrypointWorkerJobSucceeds() {
               view.at("outcome") == "succeeded" && view.at("terminal") == true,
           "real sitometrond did not expose the succeeded Worker outcome through /v1");
   Require(daemon.Stop() == 0, "real sitometrond did not stop after the Worker exited");
-  const auto replayed = journal::ReplayJournal(journal::SystemFileSystem(), journal_path,
-                                               journal::ReplayOptions{32});
+  const auto replayed =
+      journal::ReplayJournal(journal::SystemFileSystem(), journal_path, journal::ReplayOptions{32});
   Require(replayed.status == journal::ReplayStatus::kReplayed && replayed.jobs.size() == 1 &&
               replayed.unresolved.empty() && replayed.jobs[0].job_id.value == id &&
               replayed.jobs[0].state == core::JobState::kSucceeded &&

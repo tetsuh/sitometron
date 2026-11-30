@@ -114,13 +114,12 @@ int RunChild(const std::vector<std::string>& arguments) {
         if (parsed_port == 0 || parsed_port > 65535)
           throw std::runtime_error("invalid Worker control port");
         worker_control = std::make_unique<boost::asio::ip::tcp::socket>(worker_control_context);
-        worker_control->connect({boost::asio::ip::make_address("127.0.0.1"),
-                                 static_cast<unsigned short>(parsed_port)});
+        worker_control->connect(
+            {boost::asio::ip::make_address("127.0.0.1"), static_cast<unsigned short>(parsed_port)});
         const char ready = 'R';
         boost::asio::write(*worker_control, boost::asio::buffer(&ready, 1));
         const auto process_id = sitometron::test::process::ProcessId();
-        boost::asio::write(*worker_control,
-                           boost::asio::buffer(&process_id, sizeof(process_id)));
+        boost::asio::write(*worker_control, boost::asio::buffer(&process_id, sizeof(process_id)));
       }
       const bool completed = mode == "worker-completed";
       bool stop_after_send = false;
