@@ -874,6 +874,9 @@ if(SITOMETRON_BUILD_TESTS)
       nlohmann_json::nlohmann_json)
     sitometron_enable_project_warnings(sitometron_worker_v1_tests)
     sitometron_enable_sanitizers(sitometron_worker_v1_tests)
+    if(MSVC)
+      target_compile_options(sitometron_worker_v1_tests PRIVATE /bigobj)
+    endif()
     foreach(_worker_v1_check IN ITEMS
         worker_v1_listener_loopback_only
         worker_v1_endpoint_in_environment
