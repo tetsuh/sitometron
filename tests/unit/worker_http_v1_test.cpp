@@ -59,7 +59,9 @@ std::string Text(const std::filesystem::path& path) {
 Json ReadJson(const std::filesystem::path& path) {
   std::ifstream input(path, std::ios::binary);
   Require(static_cast<bool>(input), "cannot open " + Text(path));
-  return Json::parse(input);
+  std::ostringstream text;
+  text << input.rdbuf();
+  return worker::ParseStrictJson(text.str());
 }
 
 Tcp::endpoint Local(std::uint16_t port) {
@@ -162,7 +164,7 @@ void Error(const Response& response, int expected, std::string_view domain_text,
   // Compare JSON strings as JSON values so MSVC need not pick a mixed-type equality overload.
   const auto [domain, code] =
       std::pair{Json(std::string(domain_text)), Json(std::string(code_text))};
-  const auto value = Json::parse(response.body);
+  const auto value = worker::ParseStrictJson(response.body);
   const auto& error = value.at("error");
   Require(response.headers.at("content-type") == "application/json" && value.size() == 1 &&
               error.size() == 4 && error.at("domain") == domain && error.at("code") == code &&
@@ -177,7 +179,7 @@ void Running(const Response& response) {
 void Ack(const Response& response, bool authorized) {
   Status(response, authorized ? 200 : 202, "terminal report");
   Require(response.headers.at("content-type") == "application/json" &&
-              Json::parse(response.body) == Json{{"acknowledged", authorized}},
+              worker::ParseStrictJson(response.body) == Json{{"acknowledged", authorized}},
           "terminal report acknowledgment body differed");
 }
 
@@ -211,6 +213,15 @@ class Hooks final {
     for (auto& [name, slot] : slots_) slot.release = true;
     changed_.notify_all();
   }
+  void Disarm(std::string_view point) {
+    std::lock_guard lock(mutex_);
+    slots_.erase(std::string(point));
+    changed_.notify_all();
+  }
+  bool Armed(std::string_view point) const {
+    std::lock_guard lock(mutex_);
+    return slots_.contains(std::string(point));
+  }
   void Finished() {
     std::lock_guard lock(mutex_);
     finished_ = true;
@@ -236,7 +247,7 @@ class Hooks final {
     changed_.wait(lock, [&] { return slot.release; });
     return slot.result;
   }
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   std::condition_variable changed_;
   std::function<void()> after_bind_;
   std::map<std::string, Slot, std::less<>> slots_;
@@ -261,9 +272,9 @@ class Pending final {
   ~Pending() {
     if (future_.valid()) {
       hooks_.ReleaseAll();
-      if (on_unwind_) on_unwind_();
       future_.wait();
     }
+    if (on_unwind_) on_unwind_();
   }
   Response Take() { return future_.get(); }
 
@@ -336,6 +347,9 @@ struct FixtureOptions {
   std::uint16_t port = 0;
   bool with_worker = true;
   std::size_t normal_capacity = 4;
+  // Longer than the named CTest timeout: forced-expiry vectors must not pass via the real timer.
+  std::uint64_t header_timeout_ms = 600000;
+  std::uint64_t body_timeout_ms = 600000;
 };
 
 class Fixture final {
@@ -367,6 +381,8 @@ class Fixture final {
     rest = daemon::MakeJobBackend(*writer, settings.capacity, replay.jobs,
                                   std::vector<std::string>{"app"});
     options.http.listen_port = settings.port;
+    options.http.header_timeout_ms = settings.header_timeout_ms;
+    options.http.body_timeout_ms = settings.body_timeout_ms;
     if (settings.with_worker) {
       worker_hooks.AfterBind(std::move(after_bind));
       auto [owner, bound_port] = StartWorker(options, *writer, *rest, worker_hooks);

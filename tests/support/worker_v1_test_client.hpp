@@ -20,16 +20,40 @@
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace sitometron::test::worker_v1 {
 namespace asio = boost::asio;
 namespace http = boost::beast::http;
 using Tcp = asio::ip::tcp;
 using Json = nlohmann::json;
+
+inline Json ParseStrictJson(std::string_view text) {
+  if (text.find('\0') != std::string_view::npos)
+    throw std::runtime_error("JSON input contains a raw NUL byte");
+  bool duplicate = false;
+  std::vector<std::set<std::string>> object_keys;
+  const auto parsed = Json::parse(text, [&](int, Json::parse_event_t event, Json& value) {
+    if (event == Json::parse_event_t::object_start) {
+      object_keys.emplace_back();
+    } else if (event == Json::parse_event_t::key) {
+      if (object_keys.empty() || !value.is_string())
+        throw std::runtime_error("JSON key callback saw an invalid object key");
+      duplicate = !object_keys.back().insert(value.get<std::string>()).second || duplicate;
+    } else if (event == Json::parse_event_t::object_end) {
+      if (object_keys.empty()) throw std::runtime_error("JSON object stack underflow");
+      object_keys.pop_back();
+    }
+    return true;
+  });
+  if (duplicate) throw std::runtime_error("JSON input contains a duplicate object member");
+  return parsed;
+}
 
 struct Endpoint {
   std::string authority;
@@ -332,17 +356,14 @@ inline bool Acknowledged(const Reply& reply) {
   if (!body) return false;
   const auto normalized = NormalizeAckSurrogates(*body);
   if (!normalized) return false;
-  unsigned occurrences = 0;
-  const auto value = Json::parse(
-      *normalized,
-      [&](int depth, Json::parse_event_t event, Json& leaf) {
-        if (depth == 1 && event == Json::parse_event_t::key && leaf == "acknowledged")
-          ++occurrences;
-        return true;
-      },
-      false);
-  return value.is_object() && occurrences == 1 && value.at("acknowledged").is_boolean() &&
-         value.at("acknowledged") == true;
+  Json value;
+  try {
+    value = ParseStrictJson(*normalized);
+  } catch (const std::exception&) {
+    return false;
+  }
+  return value.is_object() && value.contains("acknowledged") &&
+         value.at("acknowledged").is_boolean() && value.at("acknowledged") == true;
 }
 
 inline bool FinalRefusal(unsigned status) { return status >= 400 && status < 500 && status != 408; }

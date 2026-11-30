@@ -4,6 +4,9 @@
 constexpr std::string_view k_continue = "HTTP/1.1 100 Continue\r\n\r\n";
 constexpr std::string_view k_secret = "fixture-private-path-or-token-147";
 
+template <typename Function>
+void ExpectFailure(Function&& function, std::string_view label);
+
 Response WithContinue(Tcp::endpoint endpoint, std::string_view request, bool expected) {
   worker::asio::io_context context;
   Tcp::socket socket(context);
@@ -53,11 +56,67 @@ Response ReceiveTimeout(Fixture& fixture, bool body, std::string_view outcome = 
   const auto request = Request("POST", path, Body(outcome));
   const auto partial =
       body ? request.substr(0, request.size() - 1) : request.substr(0, request.find("\r\n\r\n"));
-  Pending held(fixture.worker_hooks, [&] { return fixture.Exchange(partial); });
-  Require(fixture.worker_hooks.Wait(point),
-          "shared adapter did not arm the requested receive timer");
-  fixture.worker_hooks.Release(point);
-  return held.Take();
+  Response result;
+  {
+    Pending held(
+        fixture.worker_hooks, [&] { return fixture.Exchange(partial); },
+        [&] { fixture.worker_hooks.Disarm(point); });
+    Require(fixture.worker_hooks.Wait(point),
+            "shared adapter did not arm the requested receive timer");
+    fixture.worker_hooks.Release(point);
+    result = held.Take();
+  }
+  Require(!fixture.worker_hooks.Armed(point),
+          "forced receive expiry remained armed after the partial exchange");
+  return result;
+}
+
+Response DisconnectedReceiveTimeout(Fixture& fixture, bool body) {
+  const auto point = body ? "body_read_some" : "header_read_some";
+  fixture.worker_hooks.Arm(point, true, true);
+  const auto path = Path("running");
+  const auto request = Request("POST", path, Body());
+  const auto partial =
+      body ? request.substr(0, request.size() - 1) : request.substr(0, request.find("\r\n\r\n"));
+  worker::asio::io_context context;
+  Tcp::socket socket(context);
+  try {
+    socket.connect(Local(fixture.worker_port));
+    Write(socket, partial);
+    Require(fixture.worker_hooks.Wait(point),
+            "disconnected forced-expiry control did not reach the receive seam");
+    fixture.worker_hooks.Release(point);
+    boost::system::error_code ignored;
+    (void)socket.shutdown(Tcp::socket::shutdown_send, ignored);
+    const auto response = Decode(ReadClose(socket));
+    fixture.worker_hooks.Disarm(point);
+    return response;
+  } catch (...) {
+    fixture.worker_hooks.ReleaseAll();
+    fixture.worker_hooks.Disarm(point);
+    throw;
+  }
+}
+
+Response HeldValidRequest(Fixture& fixture) {
+  constexpr std::string_view point = "header_read_some";
+  fixture.worker_hooks.Arm(point);
+  worker::asio::io_context context;
+  Tcp::socket socket(context);
+  try {
+    socket.connect(Local(fixture.worker_port));
+    Require(fixture.worker_hooks.Wait(point),
+            "following valid request did not reach the header receive seam");
+    Write(socket, Request("POST", Path("running"), Body()));
+    fixture.worker_hooks.Release(point);
+    const auto response = Decode(ReadClose(socket));
+    fixture.worker_hooks.Disarm(point);
+    return response;
+  } catch (...) {
+    fixture.worker_hooks.ReleaseAll();
+    fixture.worker_hooks.Disarm(point);
+    throw;
+  }
 }
 
 struct WireCase {
@@ -164,13 +223,30 @@ std::vector<WireCase> WireCases() {
 }
 
 void NoLeak(const Response& response) {
-  const auto value = Json::parse(response.body);
+  const auto value = worker::ParseStrictJson(response.body);
   const auto text = value.at("error").dump();
   for (const auto forbidden : {k_secret, std::string_view("/tmp/"), std::string_view("\\\\"),
                                std::string_view("system_error"), std::string_view("recorded_at"),
                                std::string_view("boost::")})
     Require(text.find(forbidden) == std::string::npos,
             "error details or message leaked internal data");
+}
+
+void ResponseJsonNegativeControls() {
+  Response trailing;
+  trailing.status = 200;
+  trailing.version = "HTTP/1.1";
+  trailing.headers.emplace("content-type", "application/json");
+  trailing.body = R"({"acknowledged":true})";
+  trailing.body.push_back('\0');
+  trailing.body += "junk";
+  ExpectFailure([&] { Ack(trailing, true); },
+                "daemon response raw NUL and trailing junk negative control");
+
+  auto duplicate = trailing;
+  duplicate.body = R"({"acknowledged":true,"acknowledged":false})";
+  ExpectFailure([&] { Ack(duplicate, true); },
+                "daemon response duplicate acknowledgment key negative control");
 }
 
 void RequestVectors(Fixture& fixture) {
@@ -186,8 +262,15 @@ void RequestVectors(Fixture& fixture) {
     const auto timeout = ReceiveTimeout(fixture, body);
     Error(timeout, 408, "request", "request_timeout");
     NoLeak(timeout);
+    const auto disconnected = DisconnectedReceiveTimeout(fixture, body);
+    Require(disconnected.status != 408,
+            "disconnected forced-expiry control unexpectedly produced HTTP 408");
+    ExpectFailure([&] { Error(disconnected, 408, "request", "request_timeout"); },
+                  body ? "body forced-expiry disconnected negative control"
+                       : "header forced-expiry disconnected negative control");
   }
   Require(fixture.Counts() == counts, "a request refusal entered ingress or wrote the Journal");
+  for (int i = 0; i < 2; ++i) Running(HeldValidRequest(fixture));
 }
 
 void EmptyWorkerJobIds(Fixture& fixture) {
@@ -240,6 +323,7 @@ void RequestRules() {
                     "100-continue\r\n"),
             413, "payload_too_large"}})
     Error(WithContinue(target, req, false), status, "request", code);
+  ResponseJsonNegativeControls();
   RequestVectors(fixture);
   EmptyWorkerJobIds(fixture);
   ReadCompletedThenExpiry();
@@ -674,23 +758,7 @@ void OpenApiDescriptionNegativeControls(const Json& root) {
 }
 
 Json ParseOpenApiTextRejectingDuplicates(std::string_view text) {
-  bool duplicate = false;
-  std::vector<std::set<std::string>> object_keys;
-  const auto parsed = Json::parse(text, [&](int, Json::parse_event_t event, Json& value) {
-    if (event == Json::parse_event_t::object_start) {
-      object_keys.emplace_back();
-    } else if (event == Json::parse_event_t::key) {
-      Require(!object_keys.empty() && value.is_string(),
-              "OpenAPI duplicate-key loader saw an invalid object key");
-      duplicate = !object_keys.back().insert(value.get<std::string>()).second || duplicate;
-    } else if (event == Json::parse_event_t::object_end) {
-      Require(!object_keys.empty(), "OpenAPI duplicate-key loader object stack underflow");
-      object_keys.pop_back();
-    }
-    return true;
-  });
-  Require(!duplicate, "OpenAPI document contains a duplicate object member");
-  return parsed;
+  return worker::ParseStrictJson(text);
 }
 
 Json ReadOpenApiJson(const std::filesystem::path& path) {
@@ -936,6 +1004,16 @@ void OpenApiContract() {
             R"({"responses":{"400":{"description":"conflicting"},"400":{"$ref":"#/components/responses/BadRequest"}}})");
       },
       "conflicting duplicate 400 response negative control");
+  std::string openapi_trailing_nul = R"({"valid":true})";
+  openapi_trailing_nul.push_back('\0');
+  openapi_trailing_nul += "junk";
+  ExpectFailure([&] { (void)ParseOpenApiTextRejectingDuplicates(openapi_trailing_nul); },
+                "OpenAPI raw NUL and trailing junk negative control");
+  ExpectFailure(
+      [&] {
+        (void)ParseOpenApiTextRejectingDuplicates(R"({"acknowledged":true,"acknowledged":false})");
+      },
+      "duplicate acknowledgment key negative control");
   CheckOpenApiVersion(doc);
   const auto expected_label = std::set<std::string>{"request/malformed_request"};
   for (const auto candidate :
