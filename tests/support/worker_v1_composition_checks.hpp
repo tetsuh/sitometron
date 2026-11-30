@@ -1,6 +1,25 @@
 #ifndef SITOMETRON_TEST_WORKER_V1_COMPOSITION_CHECKS_HPP_
 #define SITOMETRON_TEST_WORKER_V1_COMPOSITION_CHECKS_HPP_
 
+#include <array>
+#include <charconv>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <cerrno>
+#include <csignal>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 // Included from worker_http_v1_test.cpp. These checks use the production daemon composition,
 // not either of the test ports in the lifecycle fixture.
 template <typename Composition>
@@ -24,6 +43,190 @@ void Started(daemon::Phase1Composition& daemon_instance) {
   Require(ok, "production sitometrond declined startup: " + error);
 }
 
+class EntrypointProcess final {
+ public:
+  EntrypointProcess(const std::string& executable, const std::vector<std::string>& arguments) {
+    std::vector<std::string> values;
+    values.reserve(arguments.size() + 1);
+    values.push_back(executable);
+    values.insert(values.end(), arguments.begin(), arguments.end());
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES security{};
+    security.nLength = sizeof(security);
+    security.bInheritHandle = TRUE;
+    HANDLE read_pipe = nullptr;
+    HANDLE write_pipe = nullptr;
+    Require(::CreatePipe(&read_pipe, &write_pipe, &security, 0) != FALSE,
+            "could not create sitometrond output pipe");
+    if (::SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0) == FALSE) {
+      (void)::CloseHandle(read_pipe);
+      (void)::CloseHandle(write_pipe);
+      throw std::runtime_error("could not isolate sitometrond output pipe");
+    }
+    std::string command_line;
+    for (const auto& value : values) {
+      if (!command_line.empty()) command_line.push_back(' ');
+      command_line += QuoteWindowsArgument(value);
+    }
+    std::vector<char> mutable_command(command_line.begin(), command_line.end());
+    mutable_command.push_back('\0');
+    STARTUPINFOA startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput = write_pipe;
+    startup.hStdError = write_pipe;
+    PROCESS_INFORMATION process{};
+    const bool created = ::CreateProcessA(
+        executable.c_str(), mutable_command.data(), nullptr, nullptr, TRUE,
+        CREATE_NEW_PROCESS_GROUP, nullptr, nullptr, &startup, &process) != FALSE;
+    (void)::CloseHandle(write_pipe);
+    if (!created) {
+      (void)::CloseHandle(read_pipe);
+      throw std::runtime_error("could not start sitometrond executable");
+    }
+    (void)::CloseHandle(process.hThread);
+    output_ = read_pipe;
+    process_ = process.hProcess;
+    process_id_ = process.dwProcessId;
+#else
+    int pipes[2] = {-1, -1};
+    if (::pipe(pipes) != 0) throw std::runtime_error("could not create sitometrond output pipe");
+    const auto child = ::fork();
+    if (child < 0) {
+      (void)::close(pipes[0]);
+      (void)::close(pipes[1]);
+      throw std::runtime_error("could not fork sitometrond executable");
+    }
+    if (child == 0) {
+      (void)::close(pipes[0]);
+      if (::dup2(pipes[1], STDOUT_FILENO) < 0 || ::dup2(pipes[1], STDERR_FILENO) < 0) _exit(126);
+      (void)::close(pipes[1]);
+      std::vector<char*> argv;
+      argv.reserve(values.size() + 1);
+      for (auto& value : values) argv.push_back(value.data());
+      argv.push_back(nullptr);
+      ::execv(executable.c_str(), argv.data());
+      _exit(127);
+    }
+    (void)::close(pipes[1]);
+    output_ = pipes[0];
+    process_ = child;
+#endif
+  }
+  ~EntrypointProcess() { Stop(); }
+  EntrypointProcess(const EntrypointProcess&) = delete;
+  EntrypointProcess& operator=(const EntrypointProcess&) = delete;
+
+  std::string ReadStartupLine() {
+    std::string line;
+    std::array<char, 512> buffer{};
+    for (;;) {
+      const auto newline = line.find('\n');
+      if (newline != std::string::npos) {
+        line.resize(newline);
+        return line;
+      }
+#ifdef _WIN32
+      DWORD count = 0;
+      if (::ReadFile(output_, buffer.data(), static_cast<DWORD>(buffer.size()), &count, nullptr) ==
+              FALSE ||
+          count == 0)
+        throw std::runtime_error("sitometrond did not produce a startup line");
+#else
+      const auto count = ::read(output_, buffer.data(), buffer.size());
+      if (count <= 0) {
+        if (count < 0 && errno == EINTR) continue;
+        throw std::runtime_error("sitometrond did not produce a startup line");
+      }
+#endif
+      line.append(buffer.data(), static_cast<std::size_t>(count));
+    }
+  }
+
+  int Stop() noexcept {
+#ifdef _WIN32
+    if (!process_) return exit_code_;
+    if (::GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, process_id_) == FALSE)
+      (void)::TerminateProcess(process_, 1);
+    if (::WaitForSingleObject(process_, INFINITE) != WAIT_OBJECT_0) {
+      (void)::TerminateProcess(process_, 1);
+      (void)::WaitForSingleObject(process_, INFINITE);
+    }
+    DWORD code = 1;
+    if (::GetExitCodeProcess(process_, &code) == FALSE) code = 1;
+    exit_code_ = static_cast<int>(code);
+    (void)::CloseHandle(process_);
+    (void)::CloseHandle(output_);
+    process_ = nullptr;
+    output_ = nullptr;
+#else
+    if (process_ <= 0) return exit_code_;
+    (void)::kill(process_, SIGTERM);
+    int status = 0;
+    for (;;) {
+      const auto waited = ::waitpid(process_, &status, 0);
+      if (waited == process_) break;
+      if (waited < 0 && errno == EINTR) continue;
+      exit_code_ = -1;
+      (void)::close(output_);
+      process_ = -1;
+      return exit_code_;
+    }
+    exit_code_ = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    (void)::close(output_);
+    process_ = -1;
+#endif
+    return exit_code_;
+  }
+
+ private:
+#ifdef _WIN32
+  static std::string QuoteWindowsArgument(std::string_view value) {
+    std::string quoted;
+    quoted.reserve(value.size() + 2);
+    quoted.push_back('"');
+    std::size_t slashes = 0;
+    for (const char character : value) {
+      if (character == '\\') {
+        ++slashes;
+      } else if (character == '"') {
+        quoted.append(slashes * 2 + 1, '\\');
+        quoted.push_back('"');
+        slashes = 0;
+      } else {
+        quoted.append(slashes, '\\');
+        slashes = 0;
+        quoted.push_back(character);
+      }
+    }
+    quoted.append(slashes * 2, '\\');
+    quoted.push_back('"');
+    return quoted;
+  }
+  HANDLE output_ = nullptr;
+  HANDLE process_ = nullptr;
+  DWORD process_id_ = 0;
+#else
+  int output_ = -1;
+  pid_t process_ = -1;
+#endif
+  int exit_code_ = -1;
+};
+
+std::uint16_t EntrypointRestPort(std::string_view line) {
+  constexpr std::string_view marker = "listening on 127.0.0.1:";
+  const auto begin = line.find(marker);
+  Require(begin != std::string_view::npos, "sitometrond startup line omitted its REST endpoint");
+  std::uint64_t value = 0;
+  const auto start = begin + marker.size();
+  const auto parsed = std::from_chars(line.data() + start, line.data() + line.size(), value);
+  Require(parsed.ec == std::errc{} && parsed.ptr == line.data() + line.size() && value != 0 &&
+              value <= 65535,
+          "sitometrond startup line contained an invalid REST port");
+  return static_cast<std::uint16_t>(value);
+}
+
 daemon::StartupConfig Parsed(const std::vector<std::string>& args) {
   const auto parsed = daemon::ParseStartupOptions(args);
   Require(parsed.ok, "production sitometrond refused valid --worker-listen: " + parsed.error);
@@ -31,7 +234,7 @@ daemon::StartupConfig Parsed(const std::vector<std::string>& args) {
 }
 
 struct ChildFixture {
-  explicit ChildFixture(std::string_view mode) {
+  explicit ChildFixture(std::string_view mode, std::string_view control_port = {}) {
     const auto child = std::filesystem::path(SITOMETRON_PROCESS_TEST_CHILD);
     boost::hash2::sha2_256 sha;
     std::ifstream input(child, std::ios::binary);
@@ -42,7 +245,8 @@ struct ChildFixture {
       if (input.gcount() > 0) sha.update(buffer.data(), static_cast<std::size_t>(input.gcount()));
     }
     Require(input.eof() && !input.bad(), "could not hash test child");
-    auto argv = Json::array({"--mode", mode, "--control-port", "", "--report", Text(ReportPath())});
+    auto argv = Json::array({"--mode", mode, "--control-port", control_port, "--report",
+                              Text(ReportPath())});
     if (mode.starts_with("worker-")) argv.push_back("--fixture-drives-deadlines");
     const Json data{
         {"schema", "application-registry.v1"},
@@ -307,6 +511,46 @@ void RealWorkerSendsBeforeExit() {
   composition.Stop();
 }
 
+void RealEntrypointWorkerJobSucceeds() {
+#ifndef SITOMETRON_DAEMON_EXECUTABLE
+  throw std::runtime_error("real sitometrond executable path was not configured");
+#else
+  proc::Control control;
+  ChildFixture fixture("worker-completed", control.port());
+  const auto journal_path = Text(fixture.directory.path() / "journal");
+  const auto registry_path = Text(fixture.directory.path() / "registry.json");
+  EntrypointProcess daemon(
+      SITOMETRON_DAEMON_EXECUTABLE,
+      {"--journal", journal_path, "--listen", "127.0.0.1:0", "--worker-listen", "127.0.0.1:0",
+       "--applications", registry_path});
+  const auto rest_port = EntrypointRestPort(daemon.ReadStartupLine());
+  const auto created =
+      Wire(Local(rest_port), Request("POST", "/v1/jobs", R"({"application_id":"worker-fixture"})"));
+  Status(created, 202, "real sitometrond Worker create");
+  const auto id = Json::parse(created.body).at("job_id").get<std::string>();
+  const auto child = control.Ready();
+  control.WorkerFinished(child);
+  const auto observed = ReadJson(fixture.ReportPath());
+  Require(observed.at("worker_acknowledged") == true,
+          "real sitometrond Worker did not report its acknowledgment");
+  const auto read = Wire(Local(rest_port), Request("GET", "/v1/jobs/" + id));
+  Status(read, 200, "real sitometrond Worker Job read");
+  const auto view = Json::parse(read.body);
+  Require(view.at("job_id") == id && view.at("state") == "succeeded" &&
+              view.at("outcome") == "succeeded" && view.at("terminal") == true,
+          "real sitometrond did not expose the succeeded Worker outcome through /v1");
+  Require(daemon.Stop() == 0, "real sitometrond did not stop after the Worker exited");
+  const auto replayed = journal::ReplayJournal(journal::SystemFileSystem(), journal_path,
+                                               journal::ReplayOptions{32});
+  Require(replayed.status == journal::ReplayStatus::kReplayed && replayed.jobs.size() == 1 &&
+              replayed.unresolved.empty() && replayed.jobs[0].job_id.value == id &&
+              replayed.jobs[0].state == core::JobState::kSucceeded &&
+              replayed.jobs[0].process_exit_confirmed &&
+              replayed.jobs[0].cleanup_status == core::CleanupStatus::kCompleted,
+          "real sitometrond did not durably record Worker exit and cleanup");
+#endif
+}
+
 void WorkerJobSucceeds() {
   proc::Environment inherited("SITOMETRON_WORKER_ENDPOINT", std::nullopt);
   for (const std::string mode : {"worker-completed", "worker-failed"}) {
@@ -337,6 +581,7 @@ void WorkerJobSucceeds() {
                 replayed.jobs[0].cleanup_status == core::CleanupStatus::kCompleted,
             "Worker Job exit or cleanup was not recorded durably");
   }
+  RealEntrypointWorkerJobSucceeds();
 }
 
 #endif

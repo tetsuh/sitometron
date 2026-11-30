@@ -20,14 +20,16 @@ Issues #105 and #106 enable and qualify the production External REST v1 adapter:
 routes that this document's `API` rows name. Issue #134 implements optional startup registration
 from an ADR-0015-verified file. Without `--applications`, production still registers no Application;
 with it, a registered create can commit and return `202`. Contract tests also compose the shared
-production Backend with test-only identifiers. Owner decision A of 2026-10-24 retains one I/O
-thread and synchronous completion waits: while a handler waits in AwaitCompletion no other
-connection on the listener progresses. Every ingress-admitted cancel still reaches that wait,
-including unknown and resolved-replay Jobs (one reducer-rejection turn), and a committing create
-now reaches it in production as well. ADR-0015 Section 6 retains this model; the owner decision of
-2026-11-03 assigns its reconsideration to Issue #127, not this implementation; Accepted ADR-0017
-under that Issue keeps the model for External REST v1 and gives the Worker protocol a listener and
-an I/O thread of its own.
+production Backend with test-only identifiers. Owner decision A of 2026-10-24 is implemented as
+one independent I/O thread for External REST and one independent I/O thread for Worker HTTP v1.
+Both listeners submit to the one shared writer.
+A handler waits synchronously only for the completion of its own request after the writer admits it,
+including the earlier writer turns ahead of that request; it does not wait for another Job to finish.
+An answer decided from the committed snapshot waits for no writer turn, and a terminal report never
+waits for acknowledgment authorization. Every ingress-admitted cancel still reaches its own
+completion, including unknown and resolved-replay Jobs (one reducer-rejection turn), and a
+committing create reaches it in production as well. ADR-0015 Section 6 retains this model, and
+Accepted ADR-0017 applies the same per-listener model to Worker HTTP v1.
 Issue #141 starts the registered executable as one local process under ADR-0016. Issue #147
 implements Worker HTTP v1 under ADR-0017. `--worker-listen ADDRESS:PORT` enables its own loopback
 listener. The daemon binds it before building the runner, then starts listening before External REST.

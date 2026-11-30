@@ -157,8 +157,11 @@ void RequestVectors(Fixture& fixture) {
       Require(response.headers.at("allow") == "POST", "Allow must name POST only");
     NoLeak(response);
   }
-  for (const bool body : {false, true})
-    Error(ReceiveTimeout(fixture, body), 408, "request", "request_timeout");
+  for (const bool body : {false, true}) {
+    const auto timeout = ReceiveTimeout(fixture, body);
+    Error(timeout, 408, "request", "request_timeout");
+    NoLeak(timeout);
+  }
   Require(fixture.Counts() == counts, "a request refusal entered ingress or wrote the Journal");
 }
 

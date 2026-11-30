@@ -250,15 +250,53 @@ inline std::optional<std::string> NormalizeAckNumbers(std::string_view text) {
   return result;
 }
 
+inline std::optional<std::string> NormalizeAckSurrogates(std::string_view text) {
+  const auto hex = [](char value) {
+    if (value >= '0' && value <= '9') return static_cast<unsigned>(value - '0');
+    if (value >= 'a' && value <= 'f') return static_cast<unsigned>(value - 'a' + 10);
+    if (value >= 'A' && value <= 'F') return static_cast<unsigned>(value - 'A' + 10);
+    return 16U;
+  };
+  std::string result;
+  result.reserve(text.size());
+  bool in_string = false;
+  bool escaped = false;
+  while (!text.empty()) {
+    const char first = text.front();
+    if (in_string && escaped && first == 'u' && text.size() >= 5) {
+      const auto value = (hex(text[1]) << 12U) | (hex(text[2]) << 8U) | (hex(text[3]) << 4U) |
+                         hex(text[4]);
+      if (value <= 0xFFFFU && value >= 0xD800U && value <= 0xDFFFU) {
+        result.append("uFFFD");
+        text.remove_prefix(5);
+        escaped = false;
+        continue;
+      }
+    }
+    result.push_back(first);
+    text.remove_prefix(1);
+    if (escaped) {
+      escaped = false;
+    } else if (in_string && first == '\\') {
+      escaped = true;
+    } else if (first == '"') {
+      in_string = !in_string;
+    }
+  }
+  return result;
+}
+
 inline bool Acknowledged(const Reply& reply) {
   if (reply.status != 200 || reply.body.starts_with("\xef\xbb\xbf") ||
       reply.body.find('\0') != std::string::npos)
     return false;
   const auto body = NormalizeAckNumbers(reply.body);
   if (!body) return false;
+  const auto normalized = NormalizeAckSurrogates(*body);
+  if (!normalized) return false;
   unsigned occurrences = 0;
   const auto value = Json::parse(
-      *body,
+      *normalized,
       [&](int depth, Json::parse_event_t event, Json& leaf) {
         if (depth == 1 && event == Json::parse_event_t::key && leaf == "acknowledged")
           ++occurrences;

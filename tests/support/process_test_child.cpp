@@ -107,6 +107,21 @@ int RunChild(const std::vector<std::string>& arguments) {
         throw std::runtime_error("test Worker stop registration failed");
 #endif
       const auto address = worker::ParseEndpoint(endpoint.value_or(""));
+      boost::asio::io_context worker_control_context;
+      std::unique_ptr<boost::asio::ip::tcp::socket> worker_control;
+      if (!port.empty()) {
+        const auto parsed_port = std::stoul(port);
+        if (parsed_port == 0 || parsed_port > 65535)
+          throw std::runtime_error("invalid Worker control port");
+        worker_control = std::make_unique<boost::asio::ip::tcp::socket>(worker_control_context);
+        worker_control->connect({boost::asio::ip::make_address("127.0.0.1"),
+                                 static_cast<unsigned short>(parsed_port)});
+        const char ready = 'R';
+        boost::asio::write(*worker_control, boost::asio::buffer(&ready, 1));
+        const auto process_id = sitometron::test::process::ProcessId();
+        boost::asio::write(*worker_control,
+                           boost::asio::buffer(&process_id, sizeof(process_id)));
+      }
       const bool completed = mode == "worker-completed";
       bool stop_after_send = false;
       worker::ExpireAt expired;
@@ -135,6 +150,10 @@ int RunChild(const std::vector<std::string>& arguments) {
       observation["worker_acknowledged"] = finished == worker::Finished::kAcknowledged;
       observation["worker_cooperatively_stopped"] = finished == worker::Finished::kCooperativeStop;
       WriteObservation(report, observation);
+      if (worker_control && finished == worker::Finished::kAcknowledged) {
+        const char acknowledged = 'A';
+        boost::asio::write(*worker_control, boost::asio::buffer(&acknowledged, 1));
+      }
       return finished == worker::Finished::kAcknowledged ||
                      finished == worker::Finished::kCooperativeStop
                  ? status

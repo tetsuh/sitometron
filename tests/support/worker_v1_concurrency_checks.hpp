@@ -339,9 +339,28 @@ void ErrorEnvelopeAndCodes() {
   fixture.Observe();
   expect("completed", 409, "worker", "running_not_reported");
   RequestVectors(fixture);
+  EmptyWorkerJobIds(fixture);
+  constexpr auto expect_header = "Expect: 100-continue\r\n";
   for (const auto route : {"running", "outcome"}) {
+    const auto valid = Body(route == std::string_view("outcome") ? "completed" : "");
+    const auto refuse = [&](std::string request, int status, std::string_view code) {
+      const auto response = WithContinue(Local(fixture.worker_port), request, false);
+      Error(response, status, "request", code);
+      NoLeak(response);
+    };
+    refuse(Request("POST", "/worker/v1/no-route", valid, "application/json", expect_header),
+           404, "route_not_found");
+    refuse(Request("GET", Path(route), valid, "application/json", expect_header), 405,
+           "method_not_allowed");
+    refuse(Request("POST", Path(route), valid, "text/plain", expect_header), 415,
+           "unsupported_media_type");
+    refuse(Request("POST", Path(route), {}, {},
+                  "Content-Type: application/json\r\nContent-Length: 999999\r\nExpect: "
+                  "100-continue\r\n"),
+           413, "payload_too_large");
     const auto non_head = fixture.Exchange(Request("GET", Path(route)));
     Error(non_head, 405, "request", "method_not_allowed");
+    NoLeak(non_head);
     const auto head = fixture.Exchange(Request("HEAD", Path(route)));
     Status(head, 405, "HEAD on Worker route");
     Require(head.body.empty() && head.headers.at("allow") == "POST" &&

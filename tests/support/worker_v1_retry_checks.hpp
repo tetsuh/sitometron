@@ -175,6 +175,12 @@ void ClientAckExtensions(const ClientStep& ack) {
   };
   check("valid 1e400 extension did not acknowledge", {response(body)});
   check("leading UTF-8 BOM did not trigger retry", {response(bom_body), ack});
+  check("lone high surrogate in an extension name did not acknowledge",
+        {response(R"({"acknowledged":true,"\uD800":"name"})")});
+  check("lone low surrogate in an extension value did not acknowledge",
+        {response(R"({"acknowledged":true,"extension":"\uDEAD"})")});
+  check("lone surrogates in nested extension text did not acknowledge",
+        {response(R"({"acknowledged":true,"nested":{"text":"\uD800\uDEAD"}})")});
   const auto nested =
       R"({"extension":[-0.1E+400,{"numeric text":"1e+\"-00","acknowledged":false}],"acknowledg\u0065d":true})";
   check("nested number, escaped string or escaped ACK key did not acknowledge", {response(nested)});
@@ -265,6 +271,49 @@ void ClientRetries() {
   ClientScript({pending, retry(503, "code_from_later_version"),
                 retry(500, "code_from_later_version"), retry(408, "code_from_later_version"), ack},
                worker::Finished::kAcknowledged);
+}
+
+void RecordedBeforeTransient(std::string_view outcome) {
+  const auto state = outcome == "failed" ? "failed" : "succeeded";
+  for (const auto status : {503U, 500U}) {
+    proc::Directory directory;
+    Fixture fixture(directory.path());
+    fixture.Prepare();
+    Running(fixture.Report());
+    const auto recorded = fixture.Report(outcome);
+    Ack(recorded, false);
+    const auto binding_counts = fixture.Counts();
+    unsigned attempts = 0;
+    const auto finished = worker::Run(
+        {retired::Job(1).value, retired::Worker(1).value, std::string(outcome)}, true,
+        [&](const worker::Report& report) {
+          if (report.outcome.empty()) return worker::Reply{204, {}};
+          Require(report.outcome == outcome, "terminal transient changed the report identity");
+          ++attempts;
+          if (attempts == 1) return worker::Reply{status, R"({"error":{"code":"unknown"}})"};
+          if (attempts == 2) {
+            Response binding;
+            NoWriterChange(fixture, [&] {
+              binding = fixture.Report(outcome);
+              Ack(binding, false);
+            });
+            Require(fixture.Counts() == binding_counts,
+                    "binding answer after an unknown transient changed writer state");
+            return ClientReply(binding);
+          }
+          fixture.Finalize(state);
+          const auto acknowledged = fixture.Report(outcome);
+          Ack(acknowledged, true);
+          return ClientReply(acknowledged);
+        },
+        [] { return false; }, [] { return false; });
+    Require(finished == worker::Finished::kAcknowledged && attempts == 3,
+            "recorded terminal report did not retry through the binding after a transient");
+    Require(
+        fixture.Records(core::EventType::kWorkerCompleted) == (outcome == "completed" ? 1U : 0U) &&
+            fixture.Records(core::EventType::kWorkerFailed) == (outcome == "failed" ? 1U : 0U),
+        "recorded terminal transient added a second Worker fact");
+  }
 }
 
 void TerminalTransients(std::string_view outcome) {
@@ -420,6 +469,7 @@ void OutcomeRecordedThenAcknowledged() {
     }
     TerminalTransients(outcome);
   }
+  for (const auto outcome : {"completed", "failed"}) RecordedBeforeTransient(outcome);
   for (const bool latch : {false, true}) {
     proc::Directory dir;
     Fixture fixture(dir.path());

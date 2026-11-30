@@ -73,6 +73,9 @@ int RunSitometrond(const std::vector<std::string>& args, IdentityFactory factory
 #ifdef SIGTERM
     std::signal(SIGTERM, HandleSignal);
 #endif
+#ifdef SIGBREAK
+    std::signal(SIGBREAK, HandleSignal);
+#endif
     std::cout << "sitometrond " << sitometron::Version() << " listening on "
               << parsed.config.http.listen_address << ':' << composition.listen_port() << '\n'
               << std::flush;

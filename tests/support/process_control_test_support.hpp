@@ -88,6 +88,7 @@ class Control final {
   void Ping(std::size_t index = 0);
   void Exit(std::size_t index = 0);
   void TermObserved(std::size_t index = 0);
+  void WorkerFinished(std::size_t index = 0);
   void ExitAll() noexcept;
 
  private:
