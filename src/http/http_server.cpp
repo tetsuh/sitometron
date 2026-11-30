@@ -1289,7 +1289,8 @@ class TimedRead final : public std::enable_shared_from_this<TimedRead<Handler>> 
     timer_.async_wait([self](const ErrorCode& error) {
       if (!error) {
         ErrorCode ignored;
-        (void)self->socket_.cancel(ignored);
+        const auto cancel_error = self->socket_.cancel(ignored);
+        if (cancel_error) return;
       }
     });
     socket_.async_read_some(buffer_, [self](const ErrorCode& error, std::size_t count) {
@@ -1300,7 +1301,8 @@ class TimedRead final : public std::enable_shared_from_this<TimedRead<Handler>> 
 
   void Cancel() {
     ErrorCode ignored;
-    (void)socket_.cancel(ignored);
+    const auto cancel_error = socket_.cancel(ignored);
+    if (cancel_error) return;
   }
 
  private:
