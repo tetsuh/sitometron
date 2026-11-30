@@ -309,14 +309,31 @@ std::string EffectiveDescription(const Json& root, Json value) {
   throw std::runtime_error("OpenAPI local reference cycle");
 }
 
+bool LabelTokenCharacter(char value) {
+  return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z') ||
+         (value >= '0' && value <= '9') || value == '_' || value == '-' || value == '.' ||
+         value == '+' || value == '/';
+}
+
 std::set<std::string> ErrorLabels(std::string_view description) {
-  // Capture every complete candidate token around a slash before comparing the closed label set.
-  const std::regex label_pattern(R"(\b[A-Za-z0-9_.+-]+(?:/[A-Za-z0-9_.+-]+)+\b)");
-  const std::string text(description);
   std::set<std::string> labels;
-  for (auto match = std::sregex_iterator(text.begin(), text.end(), label_pattern);
-       match != std::sregex_iterator{}; ++match) {
-    if (match->str() != "application/json") labels.insert(match->str());
+  for (std::size_t slash = 0; slash < description.size(); ++slash) {
+    if (description[slash] != '/') continue;
+    std::size_t begin = slash;
+    while (begin > 0 && LabelTokenCharacter(description[begin - 1])) --begin;
+    std::size_t end = slash + 1;
+    while (end < description.size() && LabelTokenCharacter(description[end])) ++end;
+    std::string token(description.substr(begin, end - begin));
+    while (!token.empty() && token.back() == '.') token.pop_back();
+    if (token == "application/json") continue;
+    const auto first_slash = token.find('/');
+    if (first_slash == std::string::npos || first_slash == 0 || first_slash + 1 >= token.size() ||
+        token[first_slash + 1] == '/')
+      continue;
+    if (token.find_first_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") ==
+        std::string::npos)
+      continue;
+    labels.insert(std::move(token));
   }
   return labels;
 }
@@ -656,11 +673,269 @@ void OpenApiDescriptionNegativeControls(const Json& root) {
                 "Allow schema description negative control");
 }
 
+Json ParseOpenApiTextRejectingDuplicates(std::string_view text) {
+  bool duplicate = false;
+  std::vector<std::set<std::string>> object_keys;
+  const auto parsed = Json::parse(text, [&](int, Json::parse_event_t event, Json& value) {
+    if (event == Json::parse_event_t::object_start) {
+      object_keys.emplace_back();
+    } else if (event == Json::parse_event_t::key) {
+      Require(!object_keys.empty() && value.is_string(),
+              "OpenAPI duplicate-key loader saw an invalid object key");
+      duplicate = !object_keys.back().insert(value.get<std::string>()).second || duplicate;
+    } else if (event == Json::parse_event_t::object_end) {
+      Require(!object_keys.empty(), "OpenAPI duplicate-key loader object stack underflow");
+      object_keys.pop_back();
+    }
+    return true;
+  });
+  Require(!duplicate, "OpenAPI document contains a duplicate object member");
+  return parsed;
+}
+
+Json ReadOpenApiJson(const std::filesystem::path& path) {
+  std::ifstream input(path, std::ios::binary);
+  Require(static_cast<bool>(input), "cannot open " + Text(path));
+  std::ostringstream text;
+  text << input.rdbuf();
+  return ParseOpenApiTextRejectingDuplicates(text.str());
+}
+
+Json ExpectedWorkerOpenApi() {
+  constexpr std::string_view k_authority =
+      "docs/adr/0017-let-a-worker-report-over-loopback-http-and-repeat-until-acknowledged.md";
+  constexpr std::string_view k_worker_url = "http://127.0.0.1:{port}";
+  constexpr std::string_view k_server_description =
+      "Example authority only. Use the actual bound authority supplied in "
+      "SITOMETRON_WORKER_ENDPOINT; IPv6 loopback is also supported.";
+  constexpr std::string_view k_port_description =
+      "Example only; there is no default Worker listener.";
+  constexpr std::string_view k_info_description =
+      "The optional Worker listener serves its own unauthenticated loopback HTTP/1.1 endpoint, not "
+      "the External REST endpoint. Use SITOMETRON_WORKER_ENDPOINT as the base URL. The ADR is "
+      "authoritative. The shared HTTP adapter enforces request syntax and early refusals before "
+      "route, method, media type, size, body receive time, strict JSON, and validation. There are "
+      "no query parameters. Validate the body before the path identifier. No framing or "
+      "Content-Length: 0 means no body and malformed_json; a chunked body, even an empty one, "
+      "requires a JSON media type first. The Worker repeats the identical terminal report until it "
+      "is acknowledged, it receives a final response (a 4xx other than 408), or a cooperative stop "
+      "ends repetition. See ADR-0017 §9 for the retry rules, including after 202, 408, any 5xx, or "
+      "no complete final response. A report that needs a writer turn waits for that turn, "
+      "including any turns admitted ahead of it. It never waits for capacity, another Job to "
+      "finish, or acknowledgment authorization. Responses may add fields; clients ignore "
+      "unfamiliar fields and use status for an unfamiliar error code.";
+
+  Json worker_id = Json::object();
+  worker_id["type"] = "string";
+  worker_id["pattern"] = "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
+  Json job_id = Json::object();
+  job_id["type"] = "string";
+  job_id["pattern"] = "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
+  Json worker_id_ref = Json::object();
+  worker_id_ref["$ref"] = "#/components/schemas/WorkerId";
+  Json error_envelope_ref = Json::object();
+  error_envelope_ref["$ref"] = "#/components/schemas/ErrorEnvelope";
+  Json job_parameter = Json::object();
+  job_parameter["name"] = "job_id";
+  job_parameter["in"] = "path";
+  job_parameter["required"] = true;
+  job_parameter["schema"] = job_id;
+  Json error_details = Json::object();
+  error_details["type"] = "object";
+  error_details["maxProperties"] = 0;
+  Json error_object = Json::object();
+  error_object["type"] = "object";
+  error_object["required"] = Json::array({"domain", "code", "message", "details"});
+  error_object["properties"] = Json::object();
+  error_object["properties"]["domain"] = Json{{"type", "string"}};
+  error_object["properties"]["code"] = Json{{"type", "string"}};
+  error_object["properties"]["message"] = Json::object();
+  error_object["properties"]["message"]["type"] = "string";
+  error_object["properties"]["message"]["description"] =
+      "Human-readable text. Never a filesystem path, raw OS or library error, Journal record or "
+      "secret.";
+  error_object["properties"]["details"] = error_details;
+  Json error_envelope = Json::object();
+  error_envelope["type"] = "object";
+  error_envelope["required"] = Json::array({"error"});
+  error_envelope["properties"] = Json::object();
+  error_envelope["properties"]["error"] = error_object;
+
+  const auto json_content = [](const Json& schema) {
+    return Json{{"content", Json{{"application/json", Json{{"schema", schema}}}}}};
+  };
+  const auto error_response = [&](std::string_view description) {
+    auto response = json_content(error_envelope_ref);
+    response["description"] = description;
+    return response;
+  };
+  const auto response_ref = [](std::string_view name) {
+    return Json{{"$ref", "#/components/responses/" + std::string(name)}};
+  };
+
+  Json responses;
+  Json acknowledged_schema = Json::object();
+  acknowledged_schema["type"] = "object";
+  acknowledged_schema["required"] = Json::array({"acknowledged"});
+  acknowledged_schema["properties"] = Json::object();
+  acknowledged_schema["properties"]["acknowledged"] = Json::object();
+  acknowledged_schema["properties"]["acknowledged"]["type"] = "boolean";
+  acknowledged_schema["properties"]["acknowledged"]["const"] = true;
+  responses["Acknowledged"] = json_content(acknowledged_schema);
+  responses["Acknowledged"]["description"] =
+      "The Worker may exit promptly. A live binding must have been authorized by the writer; a "
+      "restored terminal binding counts after replay. A successfully recorded late report instead "
+      "gets one best-effort acknowledgment.";
+  Json recorded_schema = acknowledged_schema;
+  recorded_schema["properties"]["acknowledged"]["const"] = false;
+  responses["Recorded"] = json_content(recorded_schema);
+  responses["Recorded"]["description"] =
+      "Recorded but not acknowledged. Repeat the identical terminal report.";
+  responses["BadRequest"] = error_response(
+      "request/malformed_request (HTTP syntax or framing), request/malformed_json (missing body, "
+      "or not exactly one strict UTF-8 JSON text; duplicate keys, raw NUL, a leading BOM, and lone "
+      "surrogates are rejected), or request/invalid_job_id after a valid body.");
+  responses["NotFound"] = error_response(
+      "request/route_not_found (unknown route or query) or job/job_not_found (Job not resident).");
+  responses["MethodNotAllowed"] = error_response(
+      "request/method_not_allowed. HEAD has the same status and headers but has no body.");
+  responses["MethodNotAllowed"]["headers"] = Json{
+      {"Allow", Json{{"required", true}, {"schema", Json{{"type", "string"}, {"const", "POST"}}}}}};
+  responses["Timeout"] = error_response("request/request_timeout while receiving the request.");
+  responses["RunningConflict"] = error_response(
+      "worker/worker_mismatch or worker/process_exited. Reducer refusals use the job domain and an "
+      "ADR-0002 rejection reason such as job/event_not_allowed_in_state.");
+  responses["Conflict"] = error_response(
+      "worker/worker_mismatch, worker/process_exited, worker/running_not_reported, or "
+      "worker/report_conflict. Reducer refusals use the job domain and an ADR-0002 rejection "
+      "reason such as job/event_not_allowed_in_state.");
+  responses["PayloadTooLarge"] = error_response("request/payload_too_large.");
+  responses["TargetTooLong"] = error_response("request/target_too_long.");
+  responses["UnsupportedMediaType"] =
+      error_response("request/unsupported_media_type; a framed body requires application/json.");
+  responses["ValidationFailed"] = error_response(
+      "request/validation_failed: unknown or missing fields, wrong types, or values outside the "
+      "allowed set.");
+  responses["HeadersTooLarge"] = error_response("request/headers_too_large.");
+  responses["Internal"] = error_response(
+      "service/internal. For the outcome operation only, this error can follow a recorded report "
+      "if the post-commit read failed.");
+  responses["NotImplemented"] =
+      error_response("request/not_implemented for an unsupported transfer coding.");
+  responses["Unavailable"] = error_response(
+      "worker/launch_not_observed, service/service_failed, service/not_ready, or service/busy. "
+      "Retry the same report; no particular next answer is promised. service_failed does not say "
+      "whether the report was recorded.");
+
+  const auto request_body = [&](std::string_view schema_name) {
+    Json schema = Json::object();
+    schema["$ref"] = "#/components/schemas/" + std::string(schema_name);
+    Json media = Json::object();
+    media["schema"] = schema;
+    Json content = Json::object();
+    content["application/json"] = media;
+    Json body = Json::object();
+    body["required"] = true;
+    body["content"] = content;
+    return body;
+  };
+  const auto common_errors = [&]() {
+    return Json{
+        {"400", response_ref("BadRequest")},           {"404", response_ref("NotFound")},
+        {"405", response_ref("MethodNotAllowed")},     {"408", response_ref("Timeout")},
+        {"413", response_ref("PayloadTooLarge")},      {"414", response_ref("TargetTooLong")},
+        {"415", response_ref("UnsupportedMediaType")}, {"422", response_ref("ValidationFailed")},
+        {"431", response_ref("HeadersTooLarge")},      {"500", response_ref("Internal")},
+        {"501", response_ref("NotImplemented")},       {"503", response_ref("Unavailable")}};
+  };
+  Json running_responses = common_errors();
+  running_responses["204"] =
+      Json{{"description",
+            "Accepted, including a repetition while the committed Job is still running. No body."}};
+  running_responses["409"] = response_ref("RunningConflict");
+  Json outcome_responses = common_errors();
+  outcome_responses["200"] = response_ref("Acknowledged");
+  outcome_responses["202"] = response_ref("Recorded");
+  outcome_responses["409"] = response_ref("Conflict");
+
+  Json parameters = Json::array();
+  parameters.push_back(Json{{"$ref", "#/components/parameters/JobId"}});
+  Json running_operation = Json::object();
+  running_operation["operationId"] = "reportWorkerRunning";
+  running_operation["summary"] = "Report that the Worker is running";
+  running_operation["parameters"] = parameters;
+  running_operation["requestBody"] = request_body("RunningReport");
+  running_operation["responses"] = running_responses;
+  Json outcome_operation = Json::object();
+  outcome_operation["operationId"] = "reportWorkerOutcome";
+  outcome_operation["summary"] = "Report or repeat the Worker's terminal outcome";
+  outcome_operation["description"] =
+      "Repeat the same outcome, never its opposite. Report completed only after a 204 running "
+      "response. A recorded report is not necessarily acknowledged. A normal committed report can "
+      "receive process_exited if exit is confirmed before the answer's snapshot read. The single "
+      "successfully normalized late report is answered 200, not established as a new binding.";
+  outcome_operation["parameters"] = parameters;
+  outcome_operation["requestBody"] = request_body("OutcomeReport");
+  outcome_operation["responses"] = outcome_responses;
+
+  Json running_path = Json::object();
+  running_path["post"] = running_operation;
+  Json outcome_path = Json::object();
+  outcome_path["post"] = outcome_operation;
+  Json running_report = Json::object();
+  running_report["type"] = "object";
+  running_report["additionalProperties"] = false;
+  running_report["required"] = Json::array({"worker_id"});
+  running_report["properties"] = Json::object();
+  running_report["properties"]["worker_id"] = worker_id_ref;
+  Json outcome_report = running_report;
+  outcome_report["required"] = Json::array({"worker_id", "outcome"});
+  outcome_report["properties"]["outcome"] = Json::object();
+  outcome_report["properties"]["outcome"]["type"] = "string";
+  outcome_report["properties"]["outcome"]["enum"] = Json::array({"completed", "failed"});
+  Json schemas = Json::object();
+  schemas["WorkerId"] = worker_id;
+  schemas["RunningReport"] = running_report;
+  schemas["OutcomeReport"] = outcome_report;
+  schemas["ErrorEnvelope"] = error_envelope;
+  Json expected = Json::object();
+  expected["openapi"] = "3.1.0";
+  expected["info"] = Json{{"title", "Sitometron Worker HTTP v1"},
+                          {"version", "1"},
+                          {"x-sitometron-status", "normative"},
+                          {"x-sitometron-authority", Json::array({k_authority})},
+                          {"description", k_info_description}};
+  expected["servers"] = Json::array(
+      {Json{{"url", k_worker_url},
+            {"description", k_server_description},
+            {"variables",
+             Json{{"port", Json{{"default", "8081"}, {"description", k_port_description}}}}}}});
+  expected["paths"] = Json::object();
+  expected["paths"]["/worker/v1/jobs/{job_id}/running"] = running_path;
+  expected["paths"]["/worker/v1/jobs/{job_id}/outcome"] = outcome_path;
+  expected["components"] = Json::object();
+  expected["components"]["parameters"]["JobId"] = job_parameter;
+  expected["components"]["schemas"] = schemas;
+  expected["components"]["responses"] = responses;
+  return expected;
+}
+
 void OpenApiContract() {
   const auto path =
       std::filesystem::path(SITOMETRON_TEST_SOURCE_DIR) / "schemas/openapi/worker-v1.openapi.json";
   Require(std::filesystem::is_regular_file(path), "Worker HTTP v1 OpenAPI document does not exist");
-  const auto doc = ReadJson(path);
+  const auto doc = ReadOpenApiJson(path);
+  const auto expected_document = ExpectedWorkerOpenApi();
+  Require(doc == expected_document,
+          "Worker OpenAPI document differs from the exact ADR expectation");
+  ExpectFailure([&] { (void)ParseOpenApiTextRejectingDuplicates(R"({"nested":{"x":1,"x":2}})"); },
+                "duplicate OpenAPI member negative control");
+  ExpectFailure(
+      [&] {
+        (void)ParseOpenApiTextRejectingDuplicates(
+            R"({"responses":{"400":{"description":"conflicting"},"400":{"$ref":"#/components/responses/BadRequest"}}})");
+      },
+      "conflicting duplicate 400 response negative control");
   CheckOpenApiVersion(doc);
   const auto expected_label = std::set<std::string>{"request/malformed_request"};
   for (const auto candidate :
@@ -864,8 +1139,18 @@ void OpenApiContract() {
       const auto& details_ref = contents.at("properties").at("details");
       const auto details_layers = WorkerLayers(doc, details_ref);
       const auto details = details_layers.back();
-      Require(details->at("type") == "object" && details->at("maxProperties") == 0,
+      Require(details->at("type") == "object" && details->at("maxProperties") == 0 &&
+                  ObjectKeys(*details) == std::set<std::string>{"type", "maxProperties"},
               "Worker error details must be pinned to an empty object");
+      auto details_pattern_mutation = *details;
+      details_pattern_mutation["pattern"] = 7;
+      ExpectFailure(
+          [&] {
+            Require(ObjectKeys(details_pattern_mutation) ==
+                        std::set<std::string>{"type", "maxProperties"},
+                    "Worker error details accepted an unexpected pattern keyword");
+          },
+          "ErrorEnvelope.details pattern negative control");
       const auto description = EffectiveDescription(doc, answer_entry);
       const auto documented = ErrorLabels(description);
       std::set<std::string> expected;
@@ -915,6 +1200,29 @@ void OpenApiContract() {
                         "local response description accepted an extended error label token");
               },
               std::string("local-label-token negative control: ") + suffix);
+        }
+        for (const auto variant : {"-request/malformed_request", "request/malformed_request+",
+                                   "request/malformed_request/", "request/malformed_request//V2"}) {
+          auto base_boundary_mutation = doc;
+          base_boundary_mutation["components"]["responses"]["BadRequest"]["description"] =
+              base_boundary_mutation["components"]["responses"]["BadRequest"]["description"]
+                  .get<std::string>() +
+              " " + variant;
+          ExpectFailure(
+              [&] {
+                Require(ErrorLabels(EffectiveDescription(base_boundary_mutation, answer_entry)) ==
+                            expected,
+                        "base response description accepted a boundary-ambiguous label");
+              },
+              std::string("base-label-boundary negative control: ") + variant);
+          auto local_boundary_mutation = answer_entry;
+          local_boundary_mutation["description"] = description + " " + variant;
+          ExpectFailure(
+              [&] {
+                Require(ErrorLabels(EffectiveDescription(doc, local_boundary_mutation)) == expected,
+                        "local response description accepted a boundary-ambiguous label");
+              },
+              std::string("local-label-boundary negative control: ") + variant);
         }
       }
       const auto route_status = std::string(terminal ? "outcome " : "running ") + status;
@@ -968,6 +1276,14 @@ void OpenApiContract() {
             },
             "Allow Header Object negative control: keyword");
         Require(allow.at("required") == true, "Worker 405 Allow header must be required");
+        auto allow_required_mutation = allow;
+        allow_required_mutation["required"] = Json::array({1});
+        ExpectFailure(
+            [&] {
+              Require(allow_required_mutation.at("required") == true,
+                      "Worker Allow header required must be true");
+            },
+            "405 Allow required negative control");
         RequireStringDescription(allow, "Worker Allow header");
         auto allow_description_mutation = allow;
         allow_description_mutation["description"] = 1;
@@ -1035,6 +1351,15 @@ void OpenApiContract() {
                     (ack.value("const", Json()) == acknowledged ||
                      ack.value("enum", Json()) == Json::array({acknowledged})),
                 "ACK response code and boolean schema disagree");
+        auto ack_required_mutation = value;
+        ack_required_mutation["required"] = Json::array({1});
+        ExpectFailure(
+            [&] {
+              Require(Strings(ack_required_mutation.at("required")).contains("acknowledged"),
+                      "ACK required must contain acknowledged");
+            },
+            acknowledged ? "200 ACK required negative control"
+                         : "202 ACK required negative control");
         CheckOpenWorkerObject(doc, WorkerLayers(doc, ack_ref), {"acknowledged"},
                               acknowledged ? "Worker 200 ACK" : "Worker 202 ACK");
         const Json plain{{"acknowledged", acknowledged}};
