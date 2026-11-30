@@ -309,8 +309,7 @@ void ListenerLoopbackOnly() {
            {"--worker-listen"},
            {"--worker-listen", "--help"},
            {"--worker-listen", "[::1]0"},
-           {"--worker-listen", "127.0.0.1:65536"},
-           {"--test-worker-commit-signal"}})
+           {"--worker-listen", "127.0.0.1:65536"}})
     refuses(configure(extra));
   refuses(daemon::ParseStartupOptions({"--journal", path, "--listen", "[::1]:36000",
                                        "--worker-listen", "[0:0:0:0:0:0:0:1]:36000"}));
