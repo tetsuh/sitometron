@@ -4,6 +4,7 @@
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/buffer.hpp>
+#include <boost/asio/cancel_after.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/error.hpp>
@@ -1276,40 +1277,35 @@ template <typename Handler>
 class TimedRead final : public std::enable_shared_from_this<TimedRead<Handler>> {
  public:
   TimedRead(tcp::socket& socket, asio::mutable_buffer buffer, std::uint64_t timeout_ms,
-            Handler handler)
+            const WorkerTestHook& hook, Handler handler)
       : socket_(socket),
         buffer_(buffer),
         timer_(socket.get_executor()),
         timeout_ms_(timeout_ms),
+        hook_(hook),
         handler_(std::move(handler)) {}
 
   void Start() {
-    timer_.expires_after(std::chrono::milliseconds(timeout_ms_));
     const auto self = this->shared_from_this();
-    timer_.async_wait([self](const ErrorCode& error) {
-      if (!error) {
-        ErrorCode ignored;
-        const auto cancel_error = self->socket_.cancel(ignored);
-        if (cancel_error) return;
-      }
-    });
-    socket_.async_read_some(buffer_, [self](const ErrorCode& error, std::size_t count) {
-      (void)self->timer_.cancel();
-      self->handler_(error, count);
-    });
+    socket_.async_read_some(
+        buffer_, asio::cancel_after(timer_, std::chrono::milliseconds(timeout_ms_),
+                                    asio::cancellation_type::total,
+                                    [self](const ErrorCode& error, std::size_t count) {
+                                      const bool queue_expiry =
+                                          !self->hook_.Visit("read_complete_before_expiry");
+                                      self->handler_(error, count);
+                                      if (queue_expiry) self->Expire();
+                                    }));
   }
 
-  void Cancel() {
-    ErrorCode ignored;
-    const auto cancel_error = socket_.cancel(ignored);
-    if (cancel_error) return;
-  }
+  void Expire() { (void)timer_.cancel(); }
 
  private:
   tcp::socket& socket_;
   asio::mutable_buffer buffer_;
   asio::steady_timer timer_;
   std::uint64_t timeout_ms_;
+  const WorkerTestHook& hook_;
   Handler handler_;
 };
 
@@ -1322,10 +1318,10 @@ asio::awaitable<std::tuple<ErrorCode, std::size_t>> ReadSome(tcp::socket& socket
   auto result = co_await asio::async_initiate<decltype(token), void(ErrorCode, std::size_t)>(
       [&socket, buffer, timeout_ms, &hook, point](auto handler) mutable {
         using Handler = decltype(handler);
-        const auto state =
-            std::make_shared<TimedRead<Handler>>(socket, buffer, timeout_ms, std::move(handler));
+        const auto state = std::make_shared<TimedRead<Handler>>(socket, buffer, timeout_ms, hook,
+                                                                std::move(handler));
         state->Start();
-        if (!hook.Visit(point)) state->Cancel();
+        if (!hook.Visit(point)) state->Expire();
       },
       token);
   co_return result;

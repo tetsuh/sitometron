@@ -21,6 +21,31 @@ Response WithContinue(Tcp::endpoint endpoint, std::string_view request, bool exp
   return Decode(ReadClose(socket));
 }
 
+void ReadCompletedThenExpiry() {
+  proc::Directory directory;
+  Fixture fixture(directory.path());
+  fixture.Prepare(true, true);
+  constexpr std::string_view read_point = "read_complete_before_expiry";
+  constexpr std::string_view next_read_point = "header_read_some";
+  fixture.worker_hooks.Arm(read_point, false);
+  const auto request = Request("POST", Path("running"), Body());
+  const auto header_end = request.find("\r\n\r\n");
+  Require(header_end != std::string::npos, "read-completes-then-expiry request lacks headers");
+  worker::asio::io_context context;
+  Tcp::socket socket(context);
+  socket.connect(Local(fixture.worker_port));
+  Write(socket, std::string_view(request).substr(0, header_end));
+  Require(fixture.worker_hooks.Wait(read_point),
+          "shared adapter did not expose the read-completes-then-expiry seam");
+  fixture.worker_hooks.Arm(next_read_point);
+  fixture.worker_hooks.Release(read_point);
+  Require(fixture.worker_hooks.Wait(next_read_point),
+          "read-completes-then-expiry did not arm the following read");
+  Write(socket, std::string_view(request).substr(header_end));
+  fixture.worker_hooks.Release(next_read_point);
+  Error(Decode(ReadClose(socket)), 409, "worker", "process_exited");
+}
+
 Response ReceiveTimeout(Fixture& fixture, bool body, std::string_view outcome = {}) {
   const auto point = body ? "body_read_some" : "header_read_some";
   fixture.worker_hooks.Arm(point, false, true);
@@ -217,6 +242,7 @@ void RequestRules() {
     Error(WithContinue(target, req, false), status, "request", code);
   RequestVectors(fixture);
   EmptyWorkerJobIds(fixture);
+  ReadCompletedThenExpiry();
 }
 
 std::set<std::string> Strings(const Json& array) {
@@ -229,6 +255,25 @@ std::set<std::string> Strings(const Json& array) {
 Json Deref(const Json& root, Json value) {
   for (int i = 0; i < 16; ++i) {
     if (!value.contains("$ref")) return value;
+    const auto ref = value.at("$ref").get<std::string>();
+    Require(ref.starts_with("#/"), "OpenAPI reference must be local");
+    value = root.at(Json::json_pointer(ref.substr(1)));
+  }
+  throw std::runtime_error("OpenAPI local reference cycle");
+}
+
+std::string EffectiveDescription(const Json& root, Json value) {
+  std::optional<std::string> override;
+  for (int i = 0; i < 16; ++i) {
+    if (value.contains("description")) {
+      Require(value.at("description").is_string(),
+              "OpenAPI response description must be a string");
+      if (!override) override = value.at("description").get<std::string>();
+    }
+    if (!value.contains("$ref")) {
+      Require(value.contains("description"), "OpenAPI response lacks a description");
+      return override.value_or(value.at("description").get<std::string>());
+    }
     const auto ref = value.at("$ref").get<std::string>();
     Require(ref.starts_with("#/"), "OpenAPI reference must be local");
     value = root.at(Json::json_pointer(ref.substr(1)));
@@ -601,7 +646,13 @@ void OpenApiContract() {
       const auto details = Deref(doc, contents.at("properties").at("details"));
       Require(details.at("type") == "object" && details.at("maxProperties") == 0,
               "Worker error details must be pinned to an empty object");
-      const auto description = answer.at("description").get<std::string>();
+      if (std::string_view(status) == "400") {
+        auto local_override = answers.at(status);
+        local_override["description"] = "request/local_override";
+        Require(EffectiveDescription(doc, local_override) == "request/local_override",
+                "OpenAPI local response description was ignored");
+      }
+      const auto description = EffectiveDescription(doc, answers.at(status));
       std::set<std::string> documented;
       for (auto match = std::sregex_iterator(description.begin(), description.end(), error_label);
            match != std::sregex_iterator{}; ++match) {
