@@ -866,7 +866,7 @@ if(SITOMETRON_BUILD_TESTS)
       SITOMETRON_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
       SITOMETRON_PROCESS_TEST_CHILD="$<TARGET_FILE:sitometron_process_test_child>"
       SITOMETRON_DAEMON_EXECUTABLE="$<TARGET_FILE:sitometrond>")
-    add_dependencies(sitometron_worker_v1_tests sitometron_process_test_child)
+    add_dependencies(sitometron_worker_v1_tests sitometron_process_test_child sitometrond)
     target_link_libraries(sitometron_worker_v1_tests PRIVATE
       sitometrond_composition sitometron::http sitometron::journal sitometron::core
       sitometron_core_fake_support sitometron_process_test_platform

@@ -181,6 +181,10 @@ void ClientAckExtensions(const ClientStep& ack) {
         {response(R"({"acknowledged":true,"extension":"\uDEAD"})")});
   check("lone surrogates in nested extension text did not acknowledge",
         {response(R"({"acknowledged":true,"nested":{"text":"\uD800\uDEAD"}})")});
+  check("invalid hex escape in an extension did not trigger retry",
+        {response(R"({"acknowledged":true,"\uD80X":"name"})"),
+         response(R"({"acknowledged":true,"extension":"\uDEAX"})"),
+         response(R"({"acknowledged":true,"nested":{"text":"\uD8X0"}})"), ack});
   const auto nested =
       R"({"extension":[-0.1E+400,{"numeric text":"1e+\"-00","acknowledged":false}],"acknowledg\u0065d":true})";
   check("nested number, escaped string or escaped ACK key did not acknowledge", {response(nested)});
@@ -274,45 +278,64 @@ void ClientRetries() {
 }
 
 void RecordedBeforeTransient(std::string_view outcome) {
+  enum class Second { kRequestTimeout, kBusy };
   const auto state = outcome == "failed" ? "failed" : "succeeded";
   for (const auto status : {503U, 500U}) {
-    proc::Directory directory;
-    Fixture fixture(directory.path());
-    fixture.Prepare();
-    Running(fixture.Report());
-    const auto recorded = fixture.Report(outcome);
-    Ack(recorded, false);
-    const auto binding_counts = fixture.Counts();
-    unsigned attempts = 0;
-    const auto finished = worker::Run(
-        {retired::Job(1).value, retired::Worker(1).value, std::string(outcome)}, true,
-        [&](const worker::Report& report) {
-          if (report.outcome.empty()) return worker::Reply{204, {}};
-          Require(report.outcome == outcome, "terminal transient changed the report identity");
-          ++attempts;
-          if (attempts == 1) return worker::Reply{status, R"({"error":{"code":"unknown"}})"};
-          if (attempts == 2) {
-            Response binding;
-            NoWriterChange(fixture, [&] {
-              binding = fixture.Report(outcome);
-              Ack(binding, false);
-            });
-            Require(fixture.Counts() == binding_counts,
-                    "binding answer after an unknown transient changed writer state");
-            return ClientReply(binding);
-          }
-          fixture.Finalize(state);
-          const auto acknowledged = fixture.Report(outcome);
-          Ack(acknowledged, true);
-          return ClientReply(acknowledged);
-        },
-        [] { return false; }, [] { return false; });
-    Require(finished == worker::Finished::kAcknowledged && attempts == 3,
-            "recorded terminal report did not retry through the binding after a transient");
-    Require(
-        fixture.Records(core::EventType::kWorkerCompleted) == (outcome == "completed" ? 1U : 0U) &&
-            fixture.Records(core::EventType::kWorkerFailed) == (outcome == "failed" ? 1U : 0U),
-        "recorded terminal transient added a second Worker fact");
+    for (const auto second : {Second::kRequestTimeout, Second::kBusy}) {
+      proc::Directory directory;
+      Fixture fixture(directory.path());
+      fixture.Prepare();
+      Running(fixture.Report());
+      const auto recorded = fixture.Report(outcome);
+      Ack(recorded, false);
+      const auto binding_counts = fixture.Counts();
+      unsigned attempts = 0;
+      const auto finished = worker::Run(
+          {retired::Job(1).value, retired::Worker(1).value, std::string(outcome)}, true,
+          [&](const worker::Report& report) {
+            if (report.outcome.empty()) return worker::Reply{204, {}};
+            Require(report.outcome == outcome, "terminal transient changed the report identity");
+            ++attempts;
+            if (attempts == 1) return worker::Reply{status, R"({"error":{"code":"unknown"}})"};
+            if (attempts == 2) {
+              if (second == Second::kRequestTimeout) {
+                const auto timeout = ReceiveTimeout(fixture, false, outcome);
+                Error(timeout, 408, "request", "request_timeout");
+                NoLeak(timeout);
+              } else {
+                const auto before = fixture.Counts();
+                const auto busy = worker::Reply{503, R"({"error":{"code":"busy"}})"};
+                Require(fixture.Counts() == before, "busy transient changed writer state");
+                return busy;
+              }
+              Require(fixture.Counts() == binding_counts,
+                      "second transient changed writer state before binding retry");
+              return worker::Reply{408, R"({"error":{"code":"request_timeout"}})"};
+            }
+            if (attempts == 3) {
+              Response binding;
+              NoWriterChange(fixture, [&] {
+                binding = fixture.Report(outcome);
+                Ack(binding, false);
+              });
+              Require(fixture.Counts() == binding_counts,
+                      "binding answer after two transients changed writer state");
+              return ClientReply(binding);
+            }
+            fixture.Finalize(state);
+            const auto acknowledged = fixture.Report(outcome);
+            Ack(acknowledged, true);
+            return ClientReply(acknowledged);
+          },
+          [] { return false; }, [] { return false; });
+      Require(finished == worker::Finished::kAcknowledged && attempts == 4,
+              "recorded terminal report did not retry through the binding after two transients");
+      Require(
+          fixture.Records(core::EventType::kWorkerCompleted) ==
+                  (outcome == "completed" ? 1U : 0U) &&
+              fixture.Records(core::EventType::kWorkerFailed) == (outcome == "failed" ? 1U : 0U),
+          "recorded terminal transient added a second Worker fact");
+    }
   }
 }
 

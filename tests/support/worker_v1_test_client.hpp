@@ -251,11 +251,11 @@ inline std::optional<std::string> NormalizeAckNumbers(std::string_view text) {
 }
 
 inline std::optional<std::string> NormalizeAckSurrogates(std::string_view text) {
-  const auto hex = [](char value) {
+  const auto hex = [](char value) -> std::optional<unsigned> {
     if (value >= '0' && value <= '9') return static_cast<unsigned>(value - '0');
     if (value >= 'a' && value <= 'f') return static_cast<unsigned>(value - 'a' + 10);
     if (value >= 'A' && value <= 'F') return static_cast<unsigned>(value - 'A' + 10);
-    return 16U;
+    return std::nullopt;
   };
   std::string result;
   result.reserve(text.size());
@@ -264,9 +264,13 @@ inline std::optional<std::string> NormalizeAckSurrogates(std::string_view text) 
   while (!text.empty()) {
     const char first = text.front();
     if (in_string && escaped && first == 'u' && text.size() >= 5) {
-      const auto value =
-          (hex(text[1]) << 12U) | (hex(text[2]) << 8U) | (hex(text[3]) << 4U) | hex(text[4]);
-      if (value <= 0xFFFFU && value >= 0xD800U && value <= 0xDFFFU) {
+      const auto digit1 = hex(text[1]);
+      const auto digit2 = hex(text[2]);
+      const auto digit3 = hex(text[3]);
+      const auto digit4 = hex(text[4]);
+      if (!digit1 || !digit2 || !digit3 || !digit4) return std::nullopt;
+      const auto value = (*digit1 << 12U) | (*digit2 << 8U) | (*digit3 << 4U) | *digit4;
+      if (value >= 0xD800U && value <= 0xDFFFU) {
         result.append("uFFFD");
         text.remove_prefix(5);
         escaped = false;
