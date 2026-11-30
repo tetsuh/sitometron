@@ -21,7 +21,8 @@ struct ClientStep {
 };
 
 worker::asio::awaitable<std::string> ScriptPeer(Tcp::acceptor& acceptor, Tcp::socket& socket,
-                                                std::string_view response) {
+                                                std::string_view response,
+                                                std::atomic_bool* diagnosed = nullptr) {
   co_await acceptor.async_accept(socket, worker::asio::use_awaitable);
   worker::http::request_parser<worker::http::string_body> parser;
   parser.eager(true);
@@ -33,6 +34,8 @@ worker::asio::awaitable<std::string> ScriptPeer(Tcp::acceptor& acceptor, Tcp::so
     const auto count = co_await socket.async_read_some(
         worker::asio::buffer(bytes),
         worker::asio::redirect_error(worker::asio::use_awaitable, error));
+    if (error == worker::asio::error::eof && diagnosed)
+      diagnosed->store(true, std::memory_order_release);
     Require(error != worker::asio::error::eof,
             "scripted Worker upload ended before a complete request frame");
     if (error) throw boost::system::system_error(error, "reading scripted Worker request");
@@ -51,10 +54,11 @@ worker::asio::awaitable<std::string> ScriptPeer(Tcp::acceptor& acceptor, Tcp::so
 }
 
 std::string RunScriptPeer(worker::asio::io_context& context, Tcp::acceptor& acceptor,
-                          Tcp::socket& socket, std::string_view response) {
+                          Tcp::socket& socket, std::string_view response,
+                          std::atomic_bool* diagnosed = nullptr) {
   std::string received;
   std::exception_ptr failure;
-  worker::asio::co_spawn(context, ScriptPeer(acceptor, socket, response),
+  worker::asio::co_spawn(context, ScriptPeer(acceptor, socket, response, diagnosed),
                          [&](std::exception_ptr error, std::string request) {
                            failure = std::move(error);
                            received = std::move(request);
@@ -65,8 +69,10 @@ std::string RunScriptPeer(worker::asio::io_context& context, Tcp::acceptor& acce
 }
 
 struct SignalOnExit {
-  std::latch& signal;
-  ~SignalOnExit() { signal.count_down(); }
+  std::latch* signal = nullptr;
+  ~SignalOnExit() {
+    if (signal) signal->count_down();
+  }
 };
 
 void IncompleteClientRequest() {
@@ -79,23 +85,22 @@ void IncompleteClientRequest() {
       worker::Report{retired::Job(1).value, retired::Worker(1).value, "completed"}.Request(
           endpoint.authority);
   truncated.pop_back();  // Content-Length still advertises the missing last byte.
-  std::latch frame_checked(1);
+  std::atomic_bool frame_checked = false;
   auto peer = std::async(std::launch::async, [&] {
-    const SignalOnExit on_exit{frame_checked};
-    return RunScriptPeer(context, acceptor, socket, "");
+    return RunScriptPeer(context, acceptor, socket, "", &frame_checked);
   });
   bool expired = false;
   const auto reply = worker::ExchangeBytes(
       endpoint, truncated,
       [&](worker::Wait point) {
         if (point != worker::Wait::kFirstHeader) return false;
-        // Keep the socket open until the peer has diagnosed the short upload. End
-        // the receive side by the same controlled expiry as in the silent-peer vector.
-        frame_checked.wait();
-        expired = true;
-        return true;
+        // The peer signals diagnosis from its own thread. This callback only reads that signal;
+        // it never blocks the client's executor while the controlled expiry is delivered.
+        expired = frame_checked.load(std::memory_order_acquire);
+        return expired;
       },
-      worker::Upload::kHalfClose);
+      worker::Upload::kAwaitControlledExpiry, worker::DeadlineMode::kControlled,
+      "scripted short-upload fixture attempt");
   bool incomplete = false;
   try {
     (void)peer.get();
@@ -136,7 +141,7 @@ void ClientScript(const std::vector<ClientStep>& steps, worker::Finished wanted,
         });
         bool expiry_called = false;
         const auto reply = [&] {
-          const SignalOnExit on_exit{attempt_finished};
+          const SignalOnExit on_exit{&attempt_finished};
           return worker::ExchangeBytes(
               endpoint, report.Request(endpoint.authority),
               [&](worker::Wait point) {
@@ -144,7 +149,8 @@ void ClientScript(const std::vector<ClientStep>& steps, worker::Finished wanted,
                 expiry_called = true;
                 return true;
               },
-              worker::Upload::kHalfClose);
+              worker::Upload::kHalfClose, worker::DeadlineMode::kControlled,
+              "scripted Worker retry fixture attempt");
         }();
         Require(peer.get() == expected,
                 "the test Worker did not resend the identical request bytes");
@@ -279,25 +285,63 @@ void ClientRetries() {
                worker::Finished::kAcknowledged);
 }
 
-Response InterruptedInterim(Fixture& fixture, std::string_view outcome) {
-  worker::asio::io_context context;
-  Tcp::socket socket(context);
-  socket.connect(Local(fixture.worker_port));
+worker::Reply InterruptedInterim(Fixture& fixture, std::string_view outcome) {
+  const auto endpoint =
+      worker::ParseEndpoint("http://127.0.0.1:" + std::to_string(fixture.worker_port));
   const auto report =
       worker::Report{retired::Job(1).value, retired::Worker(1).value, std::string(outcome)};
-  auto request = report.Request("127.0.0.1:" + std::to_string(fixture.worker_port));
-  const auto split = request.find("\r\n\r\n");
-  Require(split != std::string::npos, "interim retry request omitted its header terminator");
-  request.insert(split, "\r\nExpect: 100-continue");
-  const auto header_end = request.find("\r\n\r\n");
-  Write(socket, request.substr(0, header_end + 4));
-  std::string interim;
-  worker::asio::read_until(socket, worker::asio::dynamic_buffer(interim), "\r\n\r\n");
-  Require(interim == k_continue, "recorded binding did not issue only 100 Continue");
-  boost::system::error_code ignored;
-  socket.shutdown(Tcp::socket::shutdown_send, ignored);
-  socket.close(ignored);
-  return {};
+  const auto reply = worker::ExchangeBytes(
+      endpoint, report.Request(endpoint.authority),
+      [](worker::Wait point) { return point == worker::Wait::kHeaderAfterInterim; },
+      worker::Upload::kExpectContinueThenClose, worker::DeadlineMode::kControlled,
+      "live interim-only Worker fixture attempt");
+  Require(reply.status == 0, "recorded binding did not end after interim-only close");
+  return reply;
+}
+
+void SuccessiveLive202(std::string_view outcome) {
+  proc::Directory directory;
+  Fixture fixture(directory.path());
+  fixture.Prepare();
+  Running(fixture.Report());
+  Ack(fixture.Report(outcome), false);
+  const auto state = outcome == "failed" ? "failed" : "succeeded";
+  retired::Plan plan;
+  plan.Running(1)
+      .Add(retired::WorkerFact(1, state == std::string_view("failed") ? 2 : 1,
+                               state == std::string_view("failed")))
+      .Finalize(1, state);
+  fixture.Apply(plan, 6, 9);
+  const auto terminal =
+      worker::Report{retired::Job(1).value, retired::Worker(1).value, std::string(outcome)};
+  retired::Hold held(*fixture.writer, internal::WriterPhase::kAfterApply);
+  const auto submission = SubmitHeld(fixture, retired::Terminal(1, state), held);
+  unsigned attempts = 0;
+  const auto finished = worker::Run(
+      terminal, true,
+      [&](const worker::Report& report) {
+        if (report.outcome.empty()) return worker::Reply{204, {}};
+        Require(report == terminal, "successive 202 retry changed the report identity");
+        ++attempts;
+        const auto response = fixture.Report(outcome);
+        if (attempts < 3) {
+          Ack(response, false);
+          if (attempts == 2) {
+            held.Release();
+            Completed(fixture, submission);
+          }
+          return ClientReply(response);
+        }
+        Ack(response, true);
+        return ClientReply(response);
+      },
+      [] { return false; }, [] { return false; });
+  Require(finished == worker::Finished::kAcknowledged && attempts == 3,
+          "live Worker loop did not stop at 200 after two 202 answers");
+  Require(
+      fixture.Records(core::EventType::kWorkerCompleted) == (outcome == "completed" ? 1U : 0U) &&
+          fixture.Records(core::EventType::kWorkerFailed) == (outcome == "failed" ? 1U : 0U),
+      "successive live 202 answers added a second Worker record");
 }
 
 void RecordedThenInterim(std::string_view outcome) {
@@ -328,7 +372,7 @@ void RecordedThenInterim(std::string_view outcome) {
           const auto response = InterruptedInterim(fixture, outcome);
           Require(response.status == 0 && fixture.Counts() == binding_counts,
                   "interim-only retry entered ingress or changed the Journal");
-          return ClientReply(response);
+          return response;
         }
         fixture.Finalize(state);
         const auto acknowledged = fixture.Report(outcome);
@@ -560,6 +604,7 @@ void OutcomeRecordedThenAcknowledged() {
     TerminalTransients(outcome);
   }
   for (const auto outcome : {"completed", "failed"}) {
+    SuccessiveLive202(outcome);
     RecordedBeforeTransient(outcome);
     RecordedThenInterim(outcome);
   }

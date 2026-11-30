@@ -16,7 +16,6 @@
       "variables": { "port": { "default": "8081", "description": "Example only; there is no default Worker listener." } }
     }
   ],
-  "security": [],
   "paths": {
     "/worker/v1/jobs/{job_id}/running": {
       "post": {

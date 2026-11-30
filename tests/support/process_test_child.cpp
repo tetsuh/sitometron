@@ -125,8 +125,8 @@ int RunChild(const std::vector<std::string>& arguments) {
       bool stop_after_send = false;
       worker::ExpireAt expired;
       if (fixture_drives_deadlines) {
-        // A nonempty callback replaces the standalone timer for every fixture attempt.
-        // The success and failure fixtures expect complete replies, so don't expire them.
+        // Every fixture attempt uses only this controlled decision; the client-side watchdog
+        // fails a stalled harness without closing the socket or entering another retry.
         expired = [&](worker::Wait point) {
           // The send-and-stop fixture expires at its cooperative stop after the request was
           // written, before reading any answer. The daemon still checks the original request.
@@ -137,7 +137,11 @@ int RunChild(const std::vector<std::string>& arguments) {
       const auto finished = worker::Run(
           {observation.at("job_id"), observation.at("worker_id"),
            completed ? "completed" : "failed"},
-          completed, [&](const auto& fact) { return worker::Exchange(address, fact, expired); },
+          completed,
+          [&](const auto& fact) {
+            return worker::Exchange(address, fact, expired, worker::DeadlineMode::kControlled,
+                                    "executable Worker fixture attempt");
+          },
           [&] {
 #ifndef _WIN32
             return stop_after_send || worker_stop_requested != 0;

@@ -252,8 +252,36 @@ std::set<std::string> Strings(const Json& array) {
   return result;
 }
 
+std::set<std::string> ObjectKeys(const Json& object) {
+  Require(object.is_object(), "expected an OpenAPI object");
+  std::set<std::string> keys;
+  for (const auto& field : object.items()) keys.insert(field.key());
+  return keys;
+}
+
+void RequireStringDescription(const Json& object, std::string_view label) {
+  if (object.contains("description"))
+    Require(object.at("description").is_string(),
+            std::string(label) + " description must be a string");
+}
+
+void CheckReferenceLayer(const Json& layer, std::string_view label) {
+  if (!layer.contains("$ref")) return;
+  Require(layer.at("$ref").is_string(), std::string(label) + " reference must be a string");
+  RequireStringDescription(layer, label);
+}
+
+void RequireReferenceObject(const Json& layer, std::string_view label) {
+  CheckReferenceLayer(layer, label);
+  const auto keys = ObjectKeys(layer);
+  Require(
+      keys == std::set<std::string>{"$ref"} || keys == std::set<std::string>{"$ref", "description"},
+      std::string(label) + " reference object has an unexpected keyword");
+}
+
 Json Deref(const Json& root, Json value) {
   for (int i = 0; i < 16; ++i) {
+    CheckReferenceLayer(value, "OpenAPI");
     if (!value.contains("$ref")) return value;
     const auto ref = value.at("$ref").get<std::string>();
     Require(ref.starts_with("#/"), "OpenAPI reference must be local");
@@ -265,6 +293,7 @@ Json Deref(const Json& root, Json value) {
 std::string EffectiveDescription(const Json& root, Json value) {
   std::optional<std::string> override;
   for (int i = 0; i < 16; ++i) {
+    CheckReferenceLayer(value, "OpenAPI response");
     if (value.contains("description")) {
       Require(value.at("description").is_string(), "OpenAPI response description must be a string");
       if (!override) override = value.at("description").get<std::string>();
@@ -281,7 +310,9 @@ std::string EffectiveDescription(const Json& root, Json value) {
 }
 
 std::set<std::string> ErrorLabels(std::string_view description) {
-  const std::regex label_pattern(R"(\b[a-z][a-z0-9_]*/[a-z][a-z0-9_]*(?:[-/][a-z0-9_]+)*)");
+  // Capture the complete domain/code token, including suffixes that must be rejected rather
+  // than silently truncating the expected label at its prefix.
+  const std::regex label_pattern(R"(\b[a-z][a-z0-9_]*/[a-z][a-z0-9_]*(?:[.+/-][A-Za-z0-9_]+)*)");
   const std::string text(description);
   std::set<std::string> labels;
   for (auto match = std::sregex_iterator(text.begin(), text.end(), label_pattern);
@@ -289,13 +320,6 @@ std::set<std::string> ErrorLabels(std::string_view description) {
     if (match->str() != "application/json") labels.insert(match->str());
   }
   return labels;
-}
-
-std::set<std::string> ObjectKeys(const Json& object) {
-  Require(object.is_object(), "expected an OpenAPI object");
-  std::set<std::string> keys;
-  for (const auto& field : object.items()) keys.insert(field.key());
-  return keys;
 }
 
 template <typename Function>
@@ -427,10 +451,13 @@ WorkerSchemaLayers WorkerLayers(const Json& root, const Json& schema) {
   WorkerSchemaLayers layers{&schema};
   while (layers.back()->contains("$ref")) {
     Require(layers.size() < 16, "Worker schema local reference cycle or excessive depth");
+    CheckReferenceLayer(*layers.back(), "Worker schema");
+    RequireStringDescription(*layers.back(), "Worker schema");
     const auto ref = layers.back()->at("$ref").get<std::string>();
     Require(ref.starts_with("#/"), "Worker schema reference must be local");
     layers.push_back(&root.at(Json::json_pointer(ref.substr(1))));
   }
+  RequireStringDescription(*layers.back(), "Worker schema");
   return layers;
 }
 
@@ -457,6 +484,8 @@ void CheckRequestLanguage(const Json& root, const WorkerSchemaLayers& layers, co
   for (const auto* layer : layers) {
     if (*layer == true) continue;
     Require(layer->is_object(), label + " has a non-object constraint layer");
+    CheckReferenceLayer(*layer, label);
+    RequireStringDescription(*layer, label);
     for (const auto& entry : layer->items()) {
       const auto& key = entry.key();
       if (key == "$ref" || key == "description") continue;
@@ -507,6 +536,8 @@ void CheckOpenWorkerObject(const Json& root, const WorkerSchemaLayers& layers,
   bool typed_object = false;
   for (const auto* layer : layers) {
     if (*layer == true) continue;
+    CheckReferenceLayer(*layer, label);
+    RequireStringDescription(*layer, label);
     Require(layer->is_object() && !layer->contains("const") && !layer->contains("enum") &&
                 !layer->contains("maxProperties"),
             std::string(label) + " must allow unrestricted extension members");
@@ -535,6 +566,8 @@ void CheckWorkerErrorString(const Json& root, const WorkerSchemaLayers& error,
   const auto label = "Worker error " + std::string(field) + " must be an unrestricted string";
   for (const auto* layer : WorkerFieldLayers(root, error, field)) {
     if (*layer == true) continue;
+    CheckReferenceLayer(*layer, label);
+    RequireStringDescription(*layer, label);
     for (const auto& key : ObjectKeys(*layer)) {
       Require(key == "$ref" || key == "description" || key == "type", label);
     }
@@ -562,12 +595,82 @@ void CheckWorkerInstances(const Json& root, const Json& schema, const WorkerSche
   }
 }
 
+void CheckOpenApiRoot(const Json& doc) {
+  Require(!doc.contains("security"), "Worker OpenAPI root must not declare security");
+  constexpr std::string_view k_dialect = "https://spec.openapis.org/oas/3.1/dialect/base";
+  if (doc.contains("jsonSchemaDialect"))
+    Require(doc.at("jsonSchemaDialect").is_string() &&
+                doc.at("jsonSchemaDialect").get<std::string>() == k_dialect,
+            "Worker OpenAPI jsonSchemaDialect is not the expected value");
+  std::set<std::string> operation_ids;
+  std::size_t operations = 0;
+  for (const auto& path : doc.at("paths").items()) {
+    Require(path.value().is_object(), "Worker OpenAPI Path Item must be an object");
+    for (const auto& operation : path.value().items()) {
+      if (!operation.value().is_object() || !operation.value().contains("operationId")) continue;
+      ++operations;
+      const auto& operation_id = operation.value().at("operationId");
+      Require(operation_id.is_string(), "Worker operationId must be a string");
+      Require(operation_ids.insert(operation_id.get<std::string>()).second,
+              "Worker operationId values must be unique");
+    }
+  }
+  Require(operation_ids.size() == operations && operations == 2,
+          "Worker OpenAPI operation inventory is not unique");
+}
+
+void OpenApiDescriptionNegativeControls(const Json& root) {
+  Json request{{"type", "string"}, {"description", 1}};
+  ExpectFailure(
+      [&] {
+        CheckRequestLanguage(root, WorkerSchemaLayers{&request}, Json{{"type", "string"}},
+                             "request schema");
+      },
+      "request schema description negative control");
+
+  Json envelope{{"type", "object"}, {"description", 1}};
+  ExpectFailure(
+      [&] { CheckOpenWorkerObject(root, WorkerSchemaLayers{&envelope}, {"error"}, "envelope"); },
+      "error envelope description negative control");
+
+  Json error{{"type", "object"},
+             {"properties", {{"field", Json{{"type", "string"}, {"description", 1}}}}}};
+  ExpectFailure([&] { CheckWorkerErrorString(root, WorkerSchemaLayers{&error}, "field"); },
+                "error field description negative control");
+
+  Json details{{"type", "object"}, {"maxProperties", 0}, {"description", 1}};
+  ExpectFailure([&] { (void)WorkerLayers(root, details); }, "details description negative control");
+
+  Json acknowledgment{{"type", "boolean"}, {"description", 1}};
+  ExpectFailure([&] { (void)WorkerLayers(root, acknowledgment); },
+                "acknowledgment field description negative control");
+
+  Json allow{{"type", "string"}, {"description", 1}};
+  ExpectFailure([&] { (void)WorkerLayers(root, allow); },
+                "Allow schema description negative control");
+}
+
 void OpenApiContract() {
   const auto path =
       std::filesystem::path(SITOMETRON_TEST_SOURCE_DIR) / "schemas/openapi/worker-v1.openapi.json";
   Require(std::filesystem::is_regular_file(path), "Worker HTTP v1 OpenAPI document does not exist");
   const auto doc = ReadJson(path);
   Require(doc.at("openapi").get<std::string>().starts_with("3.1."), "expected OpenAPI 3.1");
+  CheckOpenApiRoot(doc);
+  OpenApiDescriptionNegativeControls(doc);
+  auto security_mutation = doc;
+  security_mutation["security"] = Json::array();
+  ExpectFailure([&] { CheckOpenApiRoot(security_mutation); },
+                "OpenAPI root security negative control");
+  auto dialect_mutation = doc;
+  dialect_mutation["jsonSchemaDialect"] = "https://example.invalid/dialect";
+  ExpectFailure([&] { CheckOpenApiRoot(dialect_mutation); },
+                "OpenAPI root dialect negative control");
+  auto operation_mutation = doc;
+  operation_mutation["paths"]["/worker/v1/jobs/{job_id}/outcome"]["post"]["operationId"] =
+      operation_mutation["paths"]["/worker/v1/jobs/{job_id}/running"]["post"]["operationId"];
+  ExpectFailure([&] { CheckOpenApiRoot(operation_mutation); },
+                "OpenAPI operationId uniqueness negative control");
   const auto& paths = doc.at("paths");
   Require(paths.is_object() && paths.size() == 2, "expected exactly two Worker HTTP v1 paths");
   constexpr std::pair<std::string_view, std::string_view> error_labels[] = {
@@ -653,6 +756,15 @@ void OpenApiContract() {
                            "01890f3e-7b00-7abc-7abc-000000000001", 7}},
                          "job_id");
     const auto request = Deref(doc, operation.at("requestBody"));
+    auto request_reference_mutation = request.at("content").at("application/json").at("schema");
+    request_reference_mutation["unexpected"] = true;
+    ExpectFailure(
+        [&] {
+          CheckRequestLanguage(doc, WorkerLayers(doc, request_reference_mutation),
+                               terminal ? outcome_language : running_language,
+                               "request schema reference layer");
+        },
+        "request schema reference-layer negative control");
     Require(ObjectKeys(request) == std::set<std::string>{"content", "required"},
             "Worker request body has an unexpected keyword");
     Require(request.at("required") == true, "Worker request must have a body");
@@ -693,6 +805,13 @@ void OpenApiContract() {
     for (const auto status : {"400", "404", "405", "408", "409", "413", "414", "415", "422", "431",
                               "500", "501", "503"}) {
       const auto& answer_entry = answers.at(status);
+      if (std::string_view(status) == "400") {
+        auto error_reference_mutation = answer_entry;
+        error_reference_mutation["content"] = Json::object();
+        ExpectFailure(
+            [&] { RequireReferenceObject(error_reference_mutation, "Worker error response"); },
+            "error response reference-layer negative control");
+      }
       if (std::string_view(status) == "405") {
         Require(ObjectKeys(answer_entry) == std::set<std::string>{"$ref"},
                 "Worker error response reference has an unexpected sibling");
@@ -719,8 +838,10 @@ void OpenApiContract() {
                             "Worker nested error object");
       for (const auto field : {"domain", "code", "message"})
         CheckWorkerErrorString(doc, error_layers, field);
-      const auto details = Deref(doc, contents.at("properties").at("details"));
-      Require(details.at("type") == "object" && details.at("maxProperties") == 0,
+      const auto& details_ref = contents.at("properties").at("details");
+      const auto details_layers = WorkerLayers(doc, details_ref);
+      const auto details = details_layers.back();
+      Require(details->at("type") == "object" && details->at("maxProperties") == 0,
               "Worker error details must be pinned to an empty object");
       const auto description = EffectiveDescription(doc, answer_entry);
       const auto documented = ErrorLabels(description);
@@ -750,7 +871,7 @@ void OpenApiContract() {
                       "local response description accepted an unexpected error label");
             },
             "local-description negative control");
-        for (const auto suffix : {"-extra", "/v2"}) {
+        for (const auto suffix : {".v2", "+v2", "-EXTRA", "/V2"}) {
           auto base_token_mutation = doc;
           base_token_mutation["components"]["responses"]["BadRequest"]["description"] =
               base_token_mutation["components"]["responses"]["BadRequest"]["description"]
@@ -824,7 +945,14 @@ void OpenApiContract() {
             },
             "Allow Header Object negative control: keyword");
         Require(allow.at("required") == true, "Worker 405 Allow header must be required");
+        RequireStringDescription(allow, "Worker Allow header");
+        auto allow_description_mutation = allow;
+        allow_description_mutation["description"] = 1;
+        ExpectFailure(
+            [&] { RequireStringDescription(allow_description_mutation, "Worker Allow header"); },
+            "Allow description negative control");
         const auto allow_ref = allow.at("schema");
+        (void)WorkerLayers(doc, allow_ref);
         const auto allow_schema = Deref(doc, allow_ref);
         Require(allow_schema.at("type") == "string" && allow_schema.at("const") == "POST",
                 "Worker 405 Allow header must be exactly POST");
@@ -850,6 +978,14 @@ void OpenApiContract() {
       Require(!answers.contains("204"), "outcome must not advertise 204");
       for (const bool acknowledged : {false, true}) {
         const auto& answer_entry = answers.at(acknowledged ? "200" : "202");
+        auto acknowledgment_reference_mutation = answer_entry;
+        acknowledgment_reference_mutation["content"] = Json::object();
+        ExpectFailure(
+            [&] {
+              RequireReferenceObject(acknowledgment_reference_mutation, "Worker acknowledgment");
+            },
+            acknowledged ? "200 response reference-layer negative control"
+                         : "202 response reference-layer negative control");
         Require(ObjectKeys(answer_entry) == std::set<std::string>{"$ref"},
                 "Worker acknowledgment response reference has an unexpected sibling");
         const auto answer = Deref(doc, answer_entry);
@@ -867,7 +1003,9 @@ void OpenApiContract() {
             acknowledged ? "200 description negative control" : "202 description negative control");
         const auto ack_ref = JsonContentSchema(answer);
         const auto value = Deref(doc, ack_ref);
-        const auto ack = Deref(doc, value.at("properties").at("acknowledged"));
+        const auto& ack_value_ref = value.at("properties").at("acknowledged");
+        (void)WorkerLayers(doc, ack_value_ref);
+        const auto ack = Deref(doc, ack_value_ref);
         Require(value.at("type") == "object" &&
                     Strings(value.at("required")).contains("acknowledged") &&
                     ack.at("type") == "boolean" &&

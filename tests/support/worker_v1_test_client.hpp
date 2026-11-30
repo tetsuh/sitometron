@@ -1,6 +1,7 @@
 #ifndef SITOMETRON_TEST_WORKER_V1_TEST_CLIENT_HPP_
 #define SITOMETRON_TEST_WORKER_V1_TEST_CLIENT_HPP_
 
+#include <atomic>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/io_context.hpp>
@@ -15,14 +16,19 @@
 #include <boost/none.hpp>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 namespace sitometron::test::worker_v1 {
@@ -118,11 +124,44 @@ class ReplyParser final : public http::basic_parser<false> {
 };
 
 enum class Wait { kFirstHeader, kHeaderAfterInterim, kBody };
-// The callback can inject a deterministic early expiry; every attempt also has a finite liveness
-// deadline so an unresponsive peer cannot rely on the CTest timeout.
+// A controlled fixture expiry is the only protocol deadline for fixture-driven exchanges. The
+// separate watchdog below only fails a stalled harness; it never closes a socket or retries.
 using ExpireAt = std::function<bool(Wait)>;
-enum class Upload { kKeepOpen, kHalfClose };
+enum class Upload { kKeepOpen, kHalfClose, kAwaitControlledExpiry, kExpectContinueThenClose };
+enum class DeadlineMode { kReal, kControlled };
 inline constexpr auto k_attempt_deadline = std::chrono::seconds(5);
+inline constexpr auto k_fixture_watchdog = std::chrono::seconds(15);
+
+class HarnessWatchdog final {
+ public:
+  explicit HarnessWatchdog(std::string_view label) : label_(label), thread_([this] { Run(); }) {}
+  ~HarnessWatchdog() {
+    {
+      std::lock_guard lock(mutex_);
+      stopped_ = true;
+    }
+    changed_.notify_one();
+    thread_.join();
+  }
+  HarnessWatchdog(const HarnessWatchdog&) = delete;
+  HarnessWatchdog& operator=(const HarnessWatchdog&) = delete;
+
+ private:
+  void Run() {
+    std::unique_lock lock(mutex_);
+    if (changed_.wait_for(lock, k_fixture_watchdog, [this] { return stopped_; })) return;
+    lock.unlock();
+    std::fprintf(stderr, "Worker fixture watchdog expired: %s\n", label_.c_str());
+    std::fflush(stderr);
+    std::_Exit(124);
+  }
+
+  std::string label_;
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  bool stopped_ = false;
+  std::thread thread_;
+};
 
 inline void EndAttempt(Tcp::socket& socket) {
   // A composed read can be between native reads while it consumes buffered bytes. Closing
@@ -138,13 +177,35 @@ inline asio::awaitable<Reply> ExchangeOnce(Tcp::socket& socket, const Endpoint& 
   const auto token = asio::redirect_error(asio::use_awaitable, ec);
   co_await socket.async_connect(endpoint.socket, token);
   if (ec) co_return Reply{};
-  (void)co_await asio::async_write(socket, asio::buffer(request.data(), request.size()), token);
+
+  std::string request_with_expect;
+  std::string_view outgoing = request;
+  if (upload == Upload::kExpectContinueThenClose) {
+    const auto separator = request.find("\r\n\r\n");
+    if (separator == std::string_view::npos) co_return Reply{};
+    request_with_expect = std::string(request);
+    request_with_expect.insert(separator, "\r\nExpect: 100-continue");
+    const auto header_end = request_with_expect.find("\r\n\r\n") + 4;
+    outgoing = std::string_view(request_with_expect).substr(0, header_end);
+  }
+  (void)co_await asio::async_write(socket, asio::buffer(outgoing.data(), outgoing.size()), token);
   if (ec) co_return Reply{};
-  if (upload == Upload::kHalfClose) {
-    // The scripted peer can distinguish a short request from a delayed packet at the
-    // upload boundary, without a clock or closing the client's receive side.
+  if (upload == Upload::kHalfClose || upload == Upload::kAwaitControlledExpiry) {
+    // The scripted peer can distinguish a short request from a delayed packet at the upload
+    // boundary, without a clock or closing the client's receive side.
     ec = socket.shutdown(Tcp::socket::shutdown_send, ec);
     if (ec) co_return Reply{};
+  }
+  if (upload == Upload::kAwaitControlledExpiry) {
+    // Poll only the fixture's nonblocking decision. Each post yields the client's executor, so a
+    // fixture-side signal cannot block the event loop that must deliver the controlled expiry.
+    for (;;) {
+      if (expire && expire(Wait::kFirstHeader)) {
+        EndAttempt(socket);
+        co_return Reply{};
+      }
+      co_await asio::post(socket.get_executor(), asio::use_awaitable);
+    }
   }
   const auto maybe_expire = [&](Wait point) {
     if (expire && expire(point))
@@ -159,6 +220,13 @@ inline asio::awaitable<Reply> ExchangeOnce(Tcp::socket& socket, const Endpoint& 
     if (ec) co_return Reply{};
     if (parser.Status() < 200) {
       interim = true;
+      if (upload == Upload::kExpectContinueThenClose && parser.Status() != 100)
+        throw std::runtime_error("expected HTTP 100 Continue before the controlled close");
+      if (upload == Upload::kExpectContinueThenClose && expire &&
+          expire(Wait::kHeaderAfterInterim)) {
+        EndAttempt(socket);
+        co_return Reply{};
+      }
       continue;
     }
     if (!parser.is_done()) {
@@ -171,17 +239,25 @@ inline asio::awaitable<Reply> ExchangeOnce(Tcp::socket& socket, const Endpoint& 
 }
 
 inline Reply ExchangeBytes(const Endpoint& endpoint, std::string_view request,
-                           const ExpireAt& expire, Upload upload) {
+                           const ExpireAt& expire, Upload upload,
+                           DeadlineMode deadline = DeadlineMode::kReal,
+                           std::string_view watchdog_label = "Worker fixture attempt") {
   asio::io_context io;
   Tcp::socket socket(io);
-  asio::steady_timer timer(io, k_attempt_deadline);
-  timer.async_wait([&](const boost::system::error_code& ec) {
-    if (!ec) EndAttempt(socket);
-  });
+  std::optional<asio::steady_timer> timer;
+  std::optional<HarnessWatchdog> watchdog;
+  if (deadline == DeadlineMode::kReal) {
+    timer.emplace(io, k_attempt_deadline);
+    timer->async_wait([&](const boost::system::error_code& ec) {
+      if (!ec) EndAttempt(socket);
+    });
+  } else {
+    watchdog.emplace(watchdog_label);
+  }
   Reply answer;
   asio::co_spawn(io, ExchangeOnce(socket, endpoint, request, expire, upload),
                  [&](std::exception_ptr error, Reply reply) {
-                   (void)timer.cancel();
+                   if (timer) (void)timer->cancel();
                    if (error) std::rethrow_exception(error);
                    answer = std::move(reply);
                  });
@@ -189,8 +265,11 @@ inline Reply ExchangeBytes(const Endpoint& endpoint, std::string_view request,
   return answer;
 }
 
-inline Reply Exchange(const Endpoint& endpoint, const Report& report, const ExpireAt& expire = {}) {
-  return ExchangeBytes(endpoint, report.Request(endpoint.authority), expire, Upload::kKeepOpen);
+inline Reply Exchange(const Endpoint& endpoint, const Report& report, const ExpireAt& expire = {},
+                      DeadlineMode deadline = DeadlineMode::kReal,
+                      std::string_view watchdog_label = "Worker fixture attempt") {
+  return ExchangeBytes(endpoint, report.Request(endpoint.authority), expire, Upload::kKeepOpen,
+                       deadline, watchdog_label);
 }
 
 inline bool ConsumeAckDigits(std::string_view& text) {
