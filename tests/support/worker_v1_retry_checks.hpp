@@ -295,6 +295,7 @@ Response InterruptedInterim(Fixture& fixture, std::string_view outcome) {
   worker::asio::read_until(socket, worker::asio::dynamic_buffer(interim), "\r\n\r\n");
   Require(interim == k_continue, "recorded binding did not issue only 100 Continue");
   boost::system::error_code ignored;
+  socket.shutdown(Tcp::socket::shutdown_send, ignored);
   socket.close(ignored);
   return {};
 }
