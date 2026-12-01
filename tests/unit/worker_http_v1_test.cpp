@@ -73,14 +73,92 @@ struct Response {
   std::string version;
   std::map<std::string, std::string, std::less<>> headers;
   std::string body;
+  bool is_head = false;
 };
 
-Response Decode(std::string_view bytes) {
+struct ResponseFraming {
+  bool framed = false;
+  std::optional<std::size_t> content_length;
+  bool chunked = false;
+  bool is_head = false;
+};
+
+std::string DecodeChunked(std::string_view encoded) {
+  std::string decoded;
+  std::size_t offset = 0;
+  for (;;) {
+    const auto line_end = encoded.find("\r\n", offset);
+    Require(line_end != std::string_view::npos, "chunked response lacks a size line terminator");
+    const auto semicolon = encoded.find(';', offset);
+    const auto size_end =
+        semicolon != std::string_view::npos && semicolon < line_end ? semicolon : line_end;
+    const auto size_text = encoded.substr(offset, size_end - offset);
+    Require(!size_text.empty(), "chunked response has an empty chunk size");
+    std::size_t size = 0;
+    const auto parsed =
+        std::from_chars(size_text.data(), size_text.data() + size_text.size(), size, 16);
+    Require(parsed.ec == std::errc{} && parsed.ptr == size_text.data() + size_text.size(),
+            "chunked response has an invalid chunk size");
+    offset = line_end + 2;
+    if (size == 0) {
+      for (;;) {
+        const auto trailer_end = encoded.find("\r\n", offset);
+        Require(trailer_end != std::string_view::npos,
+                "chunked response lacks its trailer terminator");
+        const bool empty_trailer = trailer_end == offset;
+        offset = trailer_end + 2;
+        if (empty_trailer) {
+          Require(offset == encoded.size(), "chunked response has trailing bytes");
+          return decoded;
+        }
+      }
+    }
+    Require(size <= encoded.size() - offset && encoded.size() - offset - size >= 2,
+            "chunked response body is incomplete");
+    decoded.append(encoded.substr(offset, size));
+    offset += size;
+    Require(encoded.substr(offset, 2) == "\r\n", "chunked response chunk lacks terminator");
+    offset += 2;
+  }
+}
+
+ResponseFraming ValidateResponseFraming(const Response& response) {
+  const auto content_length = response.headers.find("content-length");
+  const auto transfer_encoding = response.headers.find("transfer-encoding");
+  const bool has_length = content_length != response.headers.end();
+  const bool has_transfer = transfer_encoding != response.headers.end();
+  if (response.status == 204) {
+    Require(!has_length && !has_transfer && response.body.empty(),
+            "204 response has forbidden framing or a body");
+    return {false, std::nullopt, false, response.is_head};
+  }
+  Require(!(has_length && has_transfer), "response has both Content-Length and Transfer-Encoding");
+  if (has_transfer) {
+    Require(transfer_encoding->second == "chunked", "response Transfer-Encoding is not chunked");
+    return {true, std::nullopt, true, response.is_head};
+  }
+  if (has_length) {
+    std::size_t length = 0;
+    const auto value = std::string_view(content_length->second);
+    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), length);
+    Require(parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size(),
+            "response Content-Length is not a decimal length");
+    if (response.is_head)
+      Require(response.body.empty(), "HEAD response carried a body");
+    else
+      Require(length == response.body.size(), "response Content-Length does not match its body");
+    return {true, length, false, response.is_head};
+  }
+  return {false, std::nullopt, false, response.is_head};
+}
+
+Response Decode(std::string_view bytes, bool is_head = false) {
   Response response;
   const auto split = bytes.find("\r\n\r\n");
   if (split == std::string_view::npos) return response;
   std::istringstream headers(std::string(bytes.substr(0, split)));
   headers >> response.version >> response.status;
+  response.is_head = is_head;
   std::string line;
   std::getline(headers, line);
   while (std::getline(headers, line)) {
@@ -94,7 +172,12 @@ Response Decode(std::string_view bytes) {
     const auto begin = line.find_first_not_of(" \t", colon + 1);
     response.headers.emplace(std::move(key), begin == std::string::npos ? "" : line.substr(begin));
   }
-  response.body = bytes.substr(split + 4);
+  const auto raw_body = bytes.substr(split + 4);
+  if (response.headers.contains("transfer-encoding"))
+    response.body = DecodeChunked(raw_body);
+  else
+    response.body = raw_body;
+  (void)ValidateResponseFraming(response);
   return response;
 }
 
@@ -120,7 +203,8 @@ Response Wire(const Tcp::endpoint& endpoint, std::string_view request) {
   Tcp::socket socket(context);
   socket.connect(endpoint);
   Write(socket, request);
-  return Decode(ReadClose(socket));
+  const bool is_head = request.starts_with("HEAD ");
+  return Decode(ReadClose(socket), is_head);
 }
 
 bool Connects(const Tcp::endpoint& endpoint) {
@@ -161,6 +245,9 @@ void Status(const Response& response, int expected, std::string_view what) {
 void Error(const Response& response, int expected, std::string_view domain_text,
            std::string_view code_text) {
   Status(response, expected, code_text);
+  const auto framing = ValidateResponseFraming(response);
+  Require(framing.framed && !framing.is_head,
+          "body-bearing error response is not completely framed");
   // Compare JSON strings as JSON values so MSVC need not pick a mixed-type equality overload.
   const auto [domain, code] =
       std::pair{Json(std::string(domain_text)), Json(std::string(code_text))};
@@ -173,14 +260,27 @@ void Error(const Response& response, int expected, std::string_view domain_text,
 }
 void Running(const Response& response) {
   Status(response, 204, "running report");
-  Require(response.body.empty(), "204 carried a body");
-  Require(!response.headers.contains("content-length"), "204 carried Content-Length");
+  (void)ValidateResponseFraming(response);
 }
 void Ack(const Response& response, bool authorized) {
   Status(response, authorized ? 200 : 202, "terminal report");
+  const auto framing = ValidateResponseFraming(response);
+  Require(framing.framed && !framing.is_head,
+          "body-bearing acknowledgment response is not completely framed");
   Require(response.headers.at("content-type") == "application/json" &&
               worker::ParseStrictJson(response.body) == Json{{"acknowledged", authorized}},
           "terminal report acknowledgment body differed");
+}
+void HeadMatches(const Response& head, const Response& non_head) {
+  Status(head, 405, "HEAD on Worker route");
+  const auto head_framing = ValidateResponseFraming(head);
+  const auto non_head_framing = ValidateResponseFraming(non_head);
+  Require(head_framing.is_head && non_head_framing.framed &&
+              head_framing.content_length == non_head_framing.content_length,
+          "HEAD framing does not match the validated non-HEAD representation");
+  Require(head.body.empty() && head.headers.at("allow") == "POST" &&
+              head.headers.at("content-type") == non_head.headers.at("content-type"),
+          "HEAD does not match non-HEAD headers with the body omitted");
 }
 
 // The adapter supplies test-only observation points, never a replacement route or backend. A
@@ -273,9 +373,11 @@ class Hooks final {
 
 class Pending final {
  public:
-  Pending(Hooks& hooks, std::function<Response()> call, std::function<void()> on_unwind = {})
+  Pending(Hooks& hooks, std::function<Response()> call, std::function<void()> before_wait = {},
+          std::function<void()> after_wait = {})
       : hooks_(hooks),
-        on_unwind_(std::move(on_unwind)),
+        before_wait_(std::move(before_wait)),
+        after_wait_(std::move(after_wait)),
         future_(std::async(std::launch::async, [&, call = std::move(call)] {
           try {
             auto result = call();
@@ -287,17 +389,18 @@ class Pending final {
           }
         })) {}
   ~Pending() {
-    if (future_.valid()) {
-      hooks_.ReleaseAll();
-      future_.wait();
-    }
-    if (on_unwind_) on_unwind_();
+    const bool pending = future_.valid();
+    if (pending) hooks_.ReleaseAll();
+    if (before_wait_) before_wait_();
+    if (pending) future_.wait();
+    if (after_wait_) after_wait_();
   }
   Response Take() { return future_.get(); }
 
  private:
   Hooks& hooks_;
-  std::function<void()> on_unwind_;
+  std::function<void()> before_wait_;
+  std::function<void()> after_wait_;
   std::future<Response> future_;
 };
 

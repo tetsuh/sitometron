@@ -155,6 +155,17 @@ void NotReadyAndBusy() {
     proc::Directory dir;
     Fixture fixture(dir.path());
     fixture.Prepare();
+    Require(fixture.writer->LatchReadinessFailure() && fixture.writer->failed(),
+            "service failure latch was not set before the running report");
+    const auto before = fixture.Counts();
+    Error(fixture.Report(), 503, "service", "service_failed");
+    Require(fixture.Counts() == before,
+            "already-latched running report changed ingress, writer or Journal state");
+  }
+  {
+    proc::Directory dir;
+    Fixture fixture(dir.path());
+    fixture.Prepare();
     Error(fixture.Report("completed"), 409, "worker", "running_not_reported");
     Completed(fixture, fixture.writer->SubmitShutdown());
     const auto before = fixture.Counts();
@@ -387,11 +398,7 @@ void ErrorEnvelopeAndCodes() {
     Error(non_head, 405, "request", "method_not_allowed");
     NoLeak(non_head);
     const auto head = fixture.Exchange(Request("HEAD", Path(route)));
-    Status(head, 405, "HEAD on Worker route");
-    Require(head.body.empty() && head.headers.at("allow") == "POST" &&
-                head.headers.at("content-type") == non_head.headers.at("content-type") &&
-                head.headers.at("content-length") == non_head.headers.at("content-length"),
-            "HEAD does not match non-HEAD headers with the body omitted");
+    HeadMatches(head, non_head);
   }
   Running(fixture.Report());
   {

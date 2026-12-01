@@ -59,7 +59,7 @@ Response ReceiveTimeout(Fixture& fixture, bool body, std::string_view outcome = 
   Response result;
   {
     Pending held(
-        fixture.worker_hooks, [&] { return fixture.Exchange(partial); },
+        fixture.worker_hooks, [&] { return fixture.Exchange(partial); }, {},
         [&] { fixture.worker_hooks.Disarm(point); });
     Require(fixture.worker_hooks.Wait(point),
             "shared adapter did not arm the requested receive timer");
@@ -232,21 +232,59 @@ void NoLeak(const Response& response) {
             "error details or message leaked internal data");
 }
 
+Response MakeAckFramingControl(std::string body, bool is_head = false) {
+  Response response;
+  response.status = 200;
+  response.version = "HTTP/1.1";
+  response.headers.emplace("content-type", "application/json");
+  response.headers.emplace("content-length", std::to_string(body.size()));
+  response.body = std::move(body);
+  response.is_head = is_head;
+  return response;
+}
+
 void ResponseJsonNegativeControls() {
-  Response trailing;
-  trailing.status = 200;
-  trailing.version = "HTTP/1.1";
-  trailing.headers.emplace("content-type", "application/json");
-  trailing.body = R"({"acknowledged":true})";
+  auto trailing = MakeAckFramingControl(R"({"acknowledged":true})");
   trailing.body.push_back('\0');
   trailing.body += "junk";
+  trailing.headers.at("content-length") = std::to_string(trailing.body.size());
   ExpectFailure([&] { Ack(trailing, true); },
                 "daemon response raw NUL and trailing junk negative control");
 
-  auto duplicate = trailing;
-  duplicate.body = R"({"acknowledged":true,"acknowledged":false})";
+  auto duplicate = MakeAckFramingControl(R"({"acknowledged":true,"acknowledged":false})");
   ExpectFailure([&] { Ack(duplicate, true); },
                 "daemon response duplicate acknowledgment key negative control");
+}
+
+void ResponseFramingNegativeControls() {
+  const auto body = R"({"acknowledged":true})";
+  auto overstated = MakeAckFramingControl(body);
+  overstated.headers.at("content-length") = std::to_string(overstated.body.size() + 1);
+  ExpectFailure([&] { Ack(overstated, true); }, "overstated Content-Length negative control");
+
+  auto understated = MakeAckFramingControl(body);
+  understated.headers.at("content-length") = std::to_string(understated.body.size() - 1);
+  ExpectFailure([&] { Ack(understated, true); }, "understated Content-Length negative control");
+
+  auto non_head = MakeAckFramingControl(body);
+  non_head.headers.at("content-length") = std::to_string(non_head.body.size() + 1);
+  auto head = non_head;
+  head.is_head = true;
+  head.body.clear();
+  ExpectFailure([&] { HeadMatches(head, non_head); },
+                "matching wrong HEAD and non-HEAD length negative control");
+
+  Response content_length_204;
+  content_length_204.status = 204;
+  content_length_204.version = "HTTP/1.1";
+  content_length_204.headers.emplace("content-length", "0");
+  ExpectFailure([&] { Running(content_length_204); }, "204 Content-Length negative control");
+
+  Response transfer_encoding_204;
+  transfer_encoding_204.status = 204;
+  transfer_encoding_204.version = "HTTP/1.1";
+  transfer_encoding_204.headers.emplace("transfer-encoding", "chunked");
+  ExpectFailure([&] { Running(transfer_encoding_204); }, "204 Transfer-Encoding negative control");
 }
 
 void RequestVectors(Fixture& fixture) {
@@ -324,6 +362,7 @@ void RequestRules() {
             413, "payload_too_large"}})
     Error(WithContinue(target, req, false), status, "request", code);
   ResponseJsonNegativeControls();
+  ResponseFramingNegativeControls();
   RequestVectors(fixture);
   EmptyWorkerJobIds(fixture);
   ReadCompletedThenExpiry();
