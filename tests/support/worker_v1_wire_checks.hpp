@@ -326,13 +326,52 @@ void ResponseFramingNegativeControls() {
   understated.headers.at("content-length") = std::to_string(understated.body.size() - 1);
   ExpectFailure([&] { Ack(understated, true); }, "understated Content-Length negative control");
 
-  auto non_head = MakeAckFramingControl(body);
-  non_head.headers.at("content-length") = std::to_string(non_head.body.size() + 1);
-  auto head = non_head;
-  head.is_head = true;
-  head.body.clear();
-  ExpectFailure([&] { HeadMatches(head, non_head); },
+  const auto make_head_pair = [&] {
+    auto valid_non_head = MakeAckFramingControl(body);
+    valid_non_head.status = 405;
+    valid_non_head.headers.emplace("allow", "POST");
+    auto valid_head = valid_non_head;
+    valid_head.is_head = true;
+    valid_head.body.clear();
+    return std::pair{std::move(valid_head), std::move(valid_non_head)};
+  };
+  auto [valid_head, valid_non_head] = make_head_pair();
+  HeadMatches(valid_head, valid_non_head);
+
+  auto wrong_length_non_head = valid_non_head;
+  wrong_length_non_head.headers.at("content-length") =
+      std::to_string(wrong_length_non_head.body.size() + 1);
+  ExpectFailure([&] { HeadMatches(valid_head, wrong_length_non_head); },
                 "matching wrong HEAD and non-HEAD length negative control");
+
+  auto chunked_non_head = valid_non_head;
+  chunked_non_head.headers.erase("content-length");
+  chunked_non_head.headers.emplace("transfer-encoding", "chunked");
+  auto no_length_head = valid_head;
+  no_length_head.headers.erase("content-length");
+  ExpectFailure([&] { HeadMatches(no_length_head, chunked_non_head); },
+                "HEAD without Content-Length against chunked non-HEAD negative control");
+  auto chunked_head = no_length_head;
+  chunked_head.headers.emplace("transfer-encoding", "chunked");
+  ExpectFailure([&] { HeadMatches(chunked_head, chunked_non_head); },
+                "chunked HEAD without Content-Length negative control");
+
+  auto different_allow = valid_head;
+  different_allow.headers.at("allow") = "GET";
+  ExpectFailure([&] { HeadMatches(different_allow, valid_non_head); },
+                "different Allow header negative control");
+  auto different_content_type = valid_head;
+  different_content_type.headers.at("content-type") = "text/plain";
+  ExpectFailure([&] { HeadMatches(different_content_type, valid_non_head); },
+                "different Content-Type header negative control");
+  auto extra_head = valid_head;
+  extra_head.headers.emplace("x-extra", "head");
+  ExpectFailure([&] { HeadMatches(extra_head, valid_non_head); },
+                "extra HEAD header negative control");
+  auto extra_non_head = valid_non_head;
+  extra_non_head.headers.emplace("x-extra", "non-head");
+  ExpectFailure([&] { HeadMatches(valid_head, extra_non_head); },
+                "extra non-HEAD header negative control");
 
   Response content_length_204;
   content_length_204.status = 204;

@@ -236,12 +236,20 @@ void HeadMatches(const Response& head, const Response& non_head) {
   Status(head, 405, "HEAD on Worker route");
   const auto head_framing = ValidateResponseFraming(head);
   const auto non_head_framing = ValidateResponseFraming(non_head);
-  Require(head_framing.is_head && non_head_framing.framed &&
+  Require(non_head_framing.framed && !non_head_framing.chunked &&
+              non_head_framing.content_length.has_value(),
+          "non-HEAD 405 lacks a validated Content-Length");
+  Require(head_framing.framed && !head_framing.chunked && head_framing.content_length.has_value() &&
               head_framing.content_length == non_head_framing.content_length,
-          "HEAD framing does not match the validated non-HEAD representation");
-  Require(head.body.empty() && head.headers.at("allow") == "POST" &&
-              head.headers.at("content-type") == non_head.headers.at("content-type"),
-          "HEAD does not match non-HEAD headers with the body omitted");
+          "HEAD Content-Length does not match the validated non-HEAD representation");
+  Require(head.headers == non_head.headers,
+          "HEAD headers do not match the non-HEAD representation");
+  const auto head_allow = head.headers.find("allow");
+  const auto non_head_allow = non_head.headers.find("allow");
+  Require(head_allow != head.headers.end() && non_head_allow != non_head.headers.end() &&
+              head_allow->second == "POST" && non_head_allow->second == "POST",
+          "HEAD and non-HEAD responses must both allow POST");
+  Require(head.body.empty(), "HEAD response carried a body");
 }
 
 // The adapter supplies test-only observation points, never a replacement route or backend. A
