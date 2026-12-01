@@ -115,24 +115,8 @@ ResponseFraming ValidateResponseFraming(const Response& response) {
 
 Response Decode(std::string_view bytes, bool is_head = false) {
   Response response;
-  const auto split = bytes.find("\r\n\r\n");
-  if (split == std::string_view::npos) return response;
-  std::istringstream headers(std::string(bytes.substr(0, split)));
-  headers >> response.version >> response.status;
   response.is_head = is_head;
-  std::string line;
-  std::getline(headers, line);
-  while (std::getline(headers, line)) {
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    const auto colon = line.find(':');
-    if (colon == std::string::npos) continue;
-    auto key = line.substr(0, colon);
-    std::ranges::transform(key, key.begin(), [](char c) {
-      return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
-    });
-    const auto begin = line.find_first_not_of(" \t", colon + 1);
-    response.headers.emplace(std::move(key), begin == std::string::npos ? "" : line.substr(begin));
-  }
+  if (bytes.empty()) return response;
   worker::http::response_parser<worker::http::string_body> parser;
   parser.eager(true);
   parser.skip(is_head);

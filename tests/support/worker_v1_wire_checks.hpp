@@ -278,6 +278,20 @@ void RawResponseFramingNegativeControls() {
                      "\r\n0\r\n\r\n");
       },
       "raw malformed chunk negative control");
+  ExpectFailure(
+      [&] {
+        (void)Decode(
+            "HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: "
+            "chunked\r\n\r\n2;=bad\r\n{}\r\n0\r\n\r\n");
+      },
+      "raw malformed chunk extension negative control");
+  ExpectFailure(
+      [&] {
+        (void)Decode(
+            "HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: "
+            "chunked\r\n\r\n0\r\nBroken-Trailer\r\n\r\n");
+      },
+      "raw malformed trailer negative control");
 
   const std::string ack = R"({"acknowledged":true})";
   const auto get =
@@ -291,6 +305,8 @@ void RawResponseFramingNegativeControls() {
       std::to_string(ack.size() + 1) + "\r\n\r\n";
   ExpectFailure([&] { HeadMatches(Decode(head, true), validated_get); },
                 "raw HEAD representation length negative control");
+  ExpectFailure([&] { (void)Decode(head + ack, true); },
+                "raw HEAD body-after-headers negative control");
   ExpectFailure([&] { (void)Decode("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"); },
                 "raw 204 Content-Length negative control");
   ExpectFailure(
