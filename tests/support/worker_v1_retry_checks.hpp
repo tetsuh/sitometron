@@ -185,6 +185,14 @@ void ClientAckExtensions(const ClientStep& ack) {
         {response(R"({"acknowledged":true,"extension":"\uDEAD"})")});
   check("lone surrogates in nested extension text did not acknowledge",
         {response(R"({"acknowledged":true,"nested":{"text":"\uD800\uDEAD"}})")});
+  check("duplicate top-level extension names did not acknowledge",
+        {response(R"({"acknowledged":true,"extension":1,"extension":2})")});
+  check("duplicate nested extension names did not acknowledge",
+        {response(R"({"acknowledged":true,"nested":{"name":1,"\u006Eame":2}})")});
+  check("distinct emoji and replacement top-level names did not acknowledge",
+        {response(R"({"acknowledged":true,"\uD83D\uDE00":1,"\uFFFD":2})")});
+  check("distinct emoji and replacement nested names did not acknowledge",
+        {response(R"({"acknowledged":true,"nested":{"\uD83D\uDE00":1,"\uFFFD":2}})")});
   check("invalid hex escape in an extension did not trigger retry",
         {response(R"({"acknowledged":true,"\uD80X":"name"})"),
          response(R"({"acknowledged":true,"extension":"\uDEAX"})"),

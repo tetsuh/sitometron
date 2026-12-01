@@ -1,6 +1,7 @@
 #ifndef SITOMETRON_TEST_WORKER_V1_TEST_CLIENT_HPP_
 #define SITOMETRON_TEST_WORKER_V1_TEST_CLIENT_HPP_
 
+#include <algorithm>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/io_context.hpp>
@@ -315,35 +316,75 @@ inline std::optional<std::string> NormalizeAckSurrogates(std::string_view text) 
     if (value >= 'A' && value <= 'F') return static_cast<unsigned>(value - 'A' + 10);
     return std::nullopt;
   };
+  const auto append_code_unit = [](std::string& output, unsigned value) {
+    constexpr char digits[] = "0123456789ABCDEF";
+    output.append("\\u");
+    output.push_back(digits[(value >> 12U) & 0xFU]);
+    output.push_back(digits[(value >> 8U) & 0xFU]);
+    output.push_back(digits[(value >> 4U) & 0xFU]);
+    output.push_back(digits[value & 0xFU]);
+  };
   std::string result;
   result.reserve(text.size());
   bool in_string = false;
-  bool escaped = false;
-  while (!text.empty()) {
-    const char first = text.front();
-    if (in_string && escaped && first == 'u' && text.size() >= 5) {
-      const auto digit1 = hex(text[1]);
-      const auto digit2 = hex(text[2]);
-      const auto digit3 = hex(text[3]);
-      const auto digit4 = hex(text[4]);
-      if (!digit1 || !digit2 || !digit3 || !digit4) return std::nullopt;
-      const auto value = (*digit1 << 12U) | (*digit2 << 8U) | (*digit3 << 4U) | *digit4;
-      if (value >= 0xD800U && value <= 0xDFFFU) {
-        result.append("uFFFD");
-        text.remove_prefix(5);
-        escaped = false;
+  for (std::size_t index = 0; index < text.size();) {
+    const char first = text[index];
+    if (!in_string) {
+      result.push_back(first);
+      ++index;
+      if (first == '"') in_string = true;
+      continue;
+    }
+    if (first == '"') {
+      result.push_back(first);
+      ++index;
+      in_string = false;
+      continue;
+    }
+    if (first != '\\') {
+      result.push_back(first);
+      ++index;
+      continue;
+    }
+    if (index + 1 >= text.size() || text[index + 1] != 'u') {
+      result.append(text.substr(index, std::min<std::size_t>(2, text.size() - index)));
+      index += std::min<std::size_t>(2, text.size() - index);
+      continue;
+    }
+    if (index + 6 > text.size()) return std::nullopt;
+    const auto digit1 = hex(text[index + 2]);
+    const auto digit2 = hex(text[index + 3]);
+    const auto digit3 = hex(text[index + 4]);
+    const auto digit4 = hex(text[index + 5]);
+    if (!digit1 || !digit2 || !digit3 || !digit4) return std::nullopt;
+    const auto value = (*digit1 << 12U) | (*digit2 << 8U) | (*digit3 << 4U) | *digit4;
+    const bool high = value >= 0xD800U && value <= 0xDBFFU;
+    const bool low = value >= 0xDC00U && value <= 0xDFFFU;
+    if (high && index + 12 <= text.size() && text[index + 6] == '\\' && text[index + 7] == 'u') {
+      const auto low1 = hex(text[index + 8]);
+      const auto low2 = hex(text[index + 9]);
+      const auto low3 = hex(text[index + 10]);
+      const auto low4 = hex(text[index + 11]);
+      const auto next = low1 && low2 && low3 && low4
+                            ? ((*low1 << 12U) | (*low2 << 8U) | (*low3 << 4U) | *low4)
+                            : 0U;
+      if (next >= 0xDC00U && next <= 0xDFFFU) {
+        result.append(text.substr(index, 12));
+        index += 12;
         continue;
       }
     }
-    result.push_back(first);
-    text.remove_prefix(1);
-    if (escaped) {
-      escaped = false;
-    } else if (in_string && first == '\\') {
-      escaped = true;
-    } else if (first == '"') {
-      in_string = !in_string;
+    if (high || low) {
+      // Map lone UTF-16 code units to distinct private-use scalars. This makes them
+      // parseable without colliding with a valid surrogate pair or U+FFFD.
+      const auto scalar = 0xF0000U + (value - 0xD800U);
+      const auto adjusted = scalar - 0x10000U;
+      append_code_unit(result, 0xD800U + (adjusted >> 10U));
+      append_code_unit(result, 0xDC00U + (adjusted & 0x3FFU));
+    } else {
+      result.append(text.substr(index, 6));
     }
+    index += 6;
   }
   return result;
 }
@@ -356,14 +397,17 @@ inline bool Acknowledged(const Reply& reply) {
   if (!body) return false;
   const auto normalized = NormalizeAckSurrogates(*body);
   if (!normalized) return false;
-  Json value;
-  try {
-    value = ParseStrictJson(*normalized);
-  } catch (const std::exception&) {
-    return false;
-  }
-  return value.is_object() && value.contains("acknowledged") &&
-         value.at("acknowledged").is_boolean() && value.at("acknowledged") == true;
+  unsigned occurrences = 0;
+  const auto value = Json::parse(
+      *normalized,
+      [&](int depth, Json::parse_event_t event, Json& leaf) {
+        if (depth == 1 && event == Json::parse_event_t::key && leaf == "acknowledged")
+          ++occurrences;
+        return true;
+      },
+      false);
+  return value.is_object() && occurrences == 1 && value.at("acknowledged").is_boolean() &&
+         value.at("acknowledged") == true;
 }
 
 inline bool FinalRefusal(unsigned status) { return status >= 400 && status < 500 && status != 408; }

@@ -129,6 +129,31 @@ void NotReadyAndBusy() {
   {
     proc::Directory dir;
     Fixture fixture(dir.path());
+    fixture.Prepare(true, false);
+    const auto port = fixture.worker_port;
+    fixture.Stop();
+    Fixture restored(dir.path(), {.port = port});
+    Require(restored.Snapshot().state == core::JobState::kPreparing &&
+                restored.writer->unresolved().size() == 1,
+            "observed preparing replay did not remain unresolved");
+    const auto before = restored.Counts();
+    Error(restored.Report(), 503, "service", "not_ready");
+    OneRefusedSubmission(restored, before, false);
+  }
+  {
+    proc::Directory dir;
+    constexpr auto max_sequence = std::numeric_limits<std::uint64_t>::max();
+    Fixture fixture(dir.path(), {.initial_ingress_sequence = max_sequence - 3U});
+    fixture.Prepare();
+    Require(fixture.Snapshot().state == core::JobState::kPreparing,
+            "fail-closed setup did not remain preparing");
+    const auto before = fixture.Counts();
+    Error(fixture.Report(), 503, "service", "service_failed");
+    OneRefusedSubmission(fixture, before, true);
+  }
+  {
+    proc::Directory dir;
+    Fixture fixture(dir.path());
     fixture.Prepare();
     Error(fixture.Report("completed"), 409, "worker", "running_not_reported");
     Completed(fixture, fixture.writer->SubmitShutdown());

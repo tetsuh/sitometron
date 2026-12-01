@@ -214,7 +214,15 @@ class Hooks final {
     changed_.notify_all();
   }
   void Disarm(std::string_view point) {
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_);
+    const auto it = slots_.find(std::string(point));
+    if (it == slots_.end()) return;
+    it->second.release = true;
+    changed_.notify_all();
+    changed_.wait(lock, [&] {
+      const auto current = slots_.find(std::string(point));
+      return current == slots_.end() || current->second.visitors == 0;
+    });
     slots_.erase(std::string(point));
     changed_.notify_all();
   }
@@ -234,6 +242,7 @@ class Hooks final {
     bool release;
     bool result;
     bool repeat;
+    std::size_t visitors = 0;
   };
   bool OnPoint(std::string_view point) {
     if (point == "fixture_worker_bound" && after_bind_) std::exchange(after_bind_, {})();
@@ -241,11 +250,19 @@ class Hooks final {
     const auto it = slots_.find(point);
     if (it == slots_.end()) return true;
     auto& slot = it->second;
-    if (slot.entered) return slot.repeat ? slot.result : true;
-    slot.entered = true;
+    ++slot.visitors;
+    bool result = true;
+    if (slot.entered) {
+      result = slot.repeat ? slot.result : true;
+    } else {
+      slot.entered = true;
+      changed_.notify_all();
+      changed_.wait(lock, [&] { return slot.release; });
+      result = slot.result;
+    }
+    --slot.visitors;
     changed_.notify_all();
-    changed_.wait(lock, [&] { return slot.release; });
-    return slot.result;
+    return result;
   }
   mutable std::mutex mutex_;
   std::condition_variable changed_;
@@ -347,6 +364,7 @@ struct FixtureOptions {
   std::uint16_t port = 0;
   bool with_worker = true;
   std::size_t normal_capacity = 4;
+  std::uint64_t initial_ingress_sequence = 1;
   // Longer than the named CTest timeout: forced-expiry vectors must not pass via the real timer.
   std::uint64_t header_timeout_ms = 600000;
   std::uint64_t body_timeout_ms = 600000;
@@ -372,6 +390,7 @@ class Fixture final {
     config.ack_capacity = 8;
     config.callback_registration_capacity = 17;
     config.hold_supervisor_for_test = true;
+    config.initial_ingress_sequence = settings.initial_ingress_sequence;
     config.initial_journal_sequence = replay.next_sequence;
     config.replayed_jobs = replay.jobs;
     config.replayed_created_sequences = replay.created_sequences;
