@@ -156,6 +156,8 @@ struct JobOrchestrator::Impl {
     std::uint64_t created_sequence = 0;
     std::size_t claims = 0;
     bool worker_pending = false;
+    // Committed binding's authorization, independent of gate cancellation on failure.
+    bool worker_ack_view_authorized = false;
     std::uint64_t worker_sequence = 0;
     std::uint64_t worker_ingress_sequence = 0;
     RawCandidateEvent worker_payload;
@@ -232,9 +234,9 @@ struct JobOrchestrator::Impl {
   }
   static void ResetResidentInPlace(Resident& resident) noexcept {
     auto& [id, banks, prepared_effects, prepared_trace, active, exists, reserved, ticket, claimed,
-           created_sequence, claims, worker_pending, worker_sequence, worker_ingress_sequence,
-           worker_payload, generated_worker, generated_launch_operation, generated_identities,
-           timer_generation, identity_slots, gates, driving] = resident;
+           created_sequence, claims, worker_pending, worker_ack_view_authorized, worker_sequence,
+           worker_ingress_sequence, worker_payload, generated_worker, generated_launch_operation,
+           generated_identities, timer_generation, identity_slots, gates, driving] = resident;
     ClearForReset(id.value);
     for (auto& bank : banks) ResetApplyInPlace(bank);
     // Keep the original vector objects, including their debug iterator proxies and capacities.
@@ -248,6 +250,7 @@ struct JobOrchestrator::Impl {
     AssignForReset(created_sequence, std::uint64_t{0});
     AssignForReset(claims, std::size_t{0});
     AssignForReset(worker_pending, false);
+    AssignForReset(worker_ack_view_authorized, false);
     AssignForReset(worker_sequence, std::uint64_t{0});
     AssignForReset(worker_ingress_sequence, std::uint64_t{0});
     ResetCandidateInPlace(worker_payload);
@@ -326,6 +329,8 @@ struct JobOrchestrator::Impl {
       resident.banks[1] = resident.banks[0];
       resident.exists = true;
       resident.reserved = true;
+      resident.worker_ack_view_authorized =
+          IsTerminalState(jobs[i].state) && jobs[i].pending_worker_event_ack;
       resident.created_sequence = config.replayed_created_sequences.empty()
                                       ? static_cast<std::uint64_t>(i + 1)
                                       : config.replayed_created_sequences[i];
@@ -1193,17 +1198,19 @@ struct JobOrchestrator::Impl {
                           std::optional<GeneratedIdentityBundle> identities = std::nullopt,
                           std::unique_lock<std::mutex>* held_lock = nullptr,
                           std::optional<JobLaunchInputs> launch_inputs = std::nullopt,
-                          bool supervisor_owned = false) {
+                          bool supervisor_owned = false,
+                          std::optional<SourceLease> worker_lease = std::nullopt) {
     Entry entry;
     entry.kind = Entry::Kind::kCandidate;
     entry.candidate = std::move(event);
     entry.creation_identities = std::move(identities);
     entry.launch_inputs = std::move(launch_inputs);
     entry.supervisor_owned = supervisor_owned;
-    return Enqueue(std::move(entry), false, false, held_lock);
+    return Enqueue(std::move(entry), false, false, held_lock, worker_lease);
   }
   IngressResult Enqueue(Entry entry, bool /*ignored_normal*/, bool /*ignored_reserve_job*/ = false,
-                        std::unique_lock<std::mutex>* held_lock = nullptr) {
+                        std::unique_lock<std::mutex>* held_lock = nullptr,
+                        std::optional<SourceLease> worker_lease = std::nullopt) {
     std::unique_lock local_lock(mutex, std::defer_lock);
     const bool critical_candidate =
         entry.kind == Entry::Kind::kCandidate && IsCriticalCandidate(entry.candidate);
@@ -1257,6 +1264,17 @@ struct JobOrchestrator::Impl {
         entry.kind == Entry::Kind::kCommand ? entry.command.job_id : entry.candidate.job_id;
     const auto* known_slot = Find(job_id);
     const bool known = known_slot != nullptr && !known_slot->claimed;
+    if (worker_lease) {
+      constexpr auto worker_gate = static_cast<std::size_t>(GateKind::kWorker);
+      if (identity_gate != GateKind::kWorker || !known || !known_slot->exists ||
+          worker_lease->index != IndexOf(known_slot) || worker_lease->gate != worker_gate ||
+          worker_lease->borrowed || worker_lease->serial == 0 ||
+          known_slot->gates[worker_gate].exported_lease_serial != worker_lease->serial ||
+          !known_slot->gates[worker_gate].callback_lease) {
+        FailLocked();
+        return ResultLocked(IngressCode::kServiceFailed);
+      }
+    }
     bool normal = false;
     if (entry.kind == Entry::Kind::kCandidate) {
       normal = !IsCriticalCandidate(entry.candidate);
@@ -1319,7 +1337,7 @@ struct JobOrchestrator::Impl {
       entry.resident_index = IndexOf(resident);
     }
     std::optional<SourceLease> source_lease;
-    if (gate != nullptr) {
+    if (gate != nullptr && !worker_lease) {
       source_lease = AcquireGateLocked(*resident, entry.gate, true);
       if (!source_lease)
         return ResultLocked(failed ? IngressCode::kServiceFailed : IngressCode::kAdmissionClosed);
@@ -1716,6 +1734,9 @@ struct JobOrchestrator::Impl {
           ++acks;
           auto& worker = resident.gates[static_cast<std::size_t>(GateKind::kWorker)];
           worker.ack_authorized = true;
+          if (operation.id == EffectId::kAckTerminalWorkerEventIfPending &&
+              resident.banks[resident.active].snapshot.pending_worker_event_ack)
+            resident.worker_ack_view_authorized = true;
           break;
         }
         case EffectId::kRequestCooperativeStop:
@@ -1942,6 +1963,11 @@ struct JobOrchestrator::Impl {
       std::lock_guard lock(mutex);
       // Install the prepared bank and reset the unowned victim in one ingress transaction.
       // Reset uses only no-throw clears/moves of previously reserved storage.
+      const auto& installed = resident->banks[inactive].snapshot;
+      if (!installed.pending_worker_event_ack ||
+          installed.pending_worker_id != before.pending_worker_id ||
+          installed.pending_worker_event_sequence != before.pending_worker_event_sequence)
+        resident->worker_ack_view_authorized = false;
       resident->active = inactive;
       resident->exists = resident->banks[inactive].snapshot.entity_exists;
       if (event.event_type == EventType::kJobCreated) {
@@ -2005,7 +2031,8 @@ struct JobOrchestrator::Impl {
       ReleaseCreationClaimLocked(entry);
       ReleaseGateLocked(entry, true);
     }
-    Complete(entry, {Completion::Code::kSuccess, std::nullopt});
+    Complete(entry, {Completion::Code::kSuccess, std::nullopt,
+                     proposal.event_type == EventType::kLateWorkerEvent});
     Checkpoint(entry.sequence, WriterPhase::kTurnFinished);
   }
   SlotState InspectSlotLocked(std::size_t index) const {
@@ -2210,6 +2237,14 @@ IngressResult CallbackHandle::Invoke(const RawCandidateEvent& event) const {
   }
 }
 IngressResult CallbackHandle::Invoke(RawCandidateEvent&& event) const noexcept {
+  return InvokeImpl(std::move(event), std::nullopt);
+}
+IngressResult CallbackHandle::InvokeWorkerReport(JobOrchestrator::SourceLease lease,
+                                                 RawCandidateEvent&& event) const noexcept {
+  return InvokeImpl(std::move(event), lease);
+}
+IngressResult CallbackHandle::InvokeImpl(
+    RawCandidateEvent&& event, std::optional<JobOrchestrator::SourceLease> lease) const noexcept {
   if (!control_) return {IngressCode::kAdmissionClosed, 0, 0};
   JobOrchestrator* target = nullptr;
   bool concurrent = false;
@@ -2258,7 +2293,8 @@ IngressResult CallbackHandle::Invoke(RawCandidateEvent&& event) const noexcept {
     return {IngressCode::kServiceFailed, 0, 0};
   }
   try {
-    return target->SubmitCandidate(std::move(event));
+    return lease ? target->SubmitWorkerReport(*lease, std::move(event))
+                 : target->SubmitCandidate(std::move(event));
   } catch (...) {
     target->LatchFailureFromCallback();
     return {IngressCode::kServiceFailed, 0, 0};
@@ -2644,6 +2680,35 @@ std::optional<JobOrchestrator::SourceLease> JobOrchestrator::AcquireSourceLease(
   auto lease = impl_->AcquireGateLocked(*resident, kind);
   if (lease) resident->gates[lease->gate].exported_lease_serial = lease->serial;
   return lease;
+}
+JobOrchestrator::WorkerLeaseResult JobOrchestrator::AcquireWorkerReportLease(const Uuid& id) {
+  const FailureExit failure_exit{*this};
+  std::lock_guard lock(impl_->mutex);
+  if (impl_->failed) return WorkerLeaseRefusal::kServiceFailed;
+  if (impl_->recovery_closed || impl_->mode == Impl::Mode::kSealed ||
+      impl_->mode == Impl::Mode::kStopped)
+    return WorkerLeaseRefusal::kNotReady;
+  auto* resident = impl_->Find(id);
+  if (!resident || !resident->exists) return WorkerLeaseRefusal::kJobNotFound;
+  if (resident->claimed) return WorkerLeaseRefusal::kBusy;
+  const auto lease = impl_->AcquireGateLocked(*resident, Impl::GateKind::kWorker);
+  if (!lease) {
+    impl_->FailLocked();
+    return WorkerLeaseRefusal::kServiceFailed;
+  }
+  resident->gates[lease->gate].exported_lease_serial = lease->serial;
+  return *lease;
+}
+IngressResult JobOrchestrator::SubmitWorkerReport(SourceLease lease,
+                                                  RawCandidateEvent&& event) noexcept {
+  const FailureExit failure_exit{*this};
+  try {
+    return KickIf(this, impl_->Candidate(std::move(event), std::nullopt, nullptr, std::nullopt,
+                                         false, lease));
+  } catch (...) {
+    LatchReadinessFailure();
+    return impl_->Result(IngressCode::kServiceFailed);
+  }
 }
 bool JobOrchestrator::ReturnSourceLease(SourceLease lease) {
   bool returned = false;
@@ -3167,6 +3232,14 @@ std::vector<Uuid> JobOrchestrator::unresolved() const { return impl_->config.unr
 std::optional<Snapshot> JobOrchestrator::SnapshotFor(const Uuid& id) const {
   std::lock_guard lock(impl_->mutex);
   if (auto* r = impl_->Find(id)) return r->banks[r->active].snapshot;
+  return std::nullopt;
+}
+std::optional<JobOrchestrator::WorkerAckView> JobOrchestrator::SnapshotWithWorkerAck(
+    const Uuid& id) const {
+  std::lock_guard lock(impl_->mutex);
+  if (const auto* resident = impl_->Find(id); resident && resident->exists)
+    return WorkerAckView{resident->banks[resident->active].snapshot,
+                         resident->worker_ack_view_authorized};
   return std::nullopt;
 }
 std::vector<TraceRecord> JobOrchestrator::CopyTrace() const {

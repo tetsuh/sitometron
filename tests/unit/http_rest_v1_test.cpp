@@ -468,6 +468,13 @@ int UnknownRouteAndMethod() {
   FakeBackend backend;
   int result = ExpectError(Send(backend, Options{}, HealthRequest("GET", "/v1/nope")),
                            "rest_v1_unknown_route_and_method", 404, "request", "route_not_found");
+  for (const auto target :
+       {"/v1/jobs//cancel", "/worker/v1/jobs//running", "/worker/v1/jobs//outcome"}) {
+    result |= ExpectError(Send(backend, Options{}, HealthRequest("POST", target)),
+                          "rest_v1_unknown_route_and_method", 404, "request", "route_not_found");
+  }
+  result |= ExpectError(Send(backend, Options{}, HealthRequest("GET", "/v1/jobs/")),
+                        "rest_v1_unknown_route_and_method", 404, "request", "route_not_found");
   const auto response = Send(backend, Options{}, HealthRequest("PUT"));
   result |= ExpectError(response, "rest_v1_unknown_route_and_method", 405, "request",
                         "method_not_allowed");

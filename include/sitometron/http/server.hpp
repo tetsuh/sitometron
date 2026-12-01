@@ -67,20 +67,28 @@ class Backend {
                                             const std::string& principal) = 0;
 };
 
+class WorkerBackend;
+
 class Server final {
  public:
   Server(Options options, Backend& backend);
+  Server(Options options, WorkerBackend& backend);
   ~Server();
   Server(const Server&) = delete;
   Server& operator=(const Server&) = delete;
 
+  // Bind reserves an endpoint without accepting connections. Start retains the combined path.
+  [[nodiscard]] bool Bind(std::string& error);
+  [[nodiscard]] bool StartListening(std::string& error);
   [[nodiscard]] bool Start(std::string& error);
   void Stop() noexcept;
+  [[nodiscard]] const std::string& bound_address() const noexcept;
   [[nodiscard]] std::uint16_t port() const noexcept;
 
   struct Impl;
 
  private:
+  friend class ServerAccess;
   std::unique_ptr<Impl> impl_;
 };
 

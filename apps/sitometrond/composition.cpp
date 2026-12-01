@@ -20,6 +20,19 @@
 #include <variant>
 #include <vector>
 
+#ifdef _WIN32
+// IP Helper uses Win32 types; load Winsock 2 before the Windows headers.
+// clang-format off
+#include <winsock2.h>
+#include <windows.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+// clang-format on
+#else
+#include <net/if.h>
+#include <netinet/in.h>
+#endif
+
 #include "handoff_probe.hpp"
 #include "job_orchestrator.hpp"
 #include "runner_internal.hpp"
@@ -30,6 +43,7 @@
 #include "sitometron/journal/segment_journal.hpp"
 #include "sitometron/process/runner.hpp"
 #include "sitometron/registry/registry.hpp"
+#include "worker_backend.hpp"
 
 namespace sitometron::daemon {
 namespace {
@@ -409,6 +423,30 @@ bool ParseUnsigned(std::string_view text, std::uint64_t& value) {
   return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
 }
 
+// The scope is not needed to bind IPv6 loopback, but the option must be valid in full.
+// Validate it here instead of forwarding the suffix to Asio's permissive conversion.
+bool StripWorkerScope(std::string& address) {
+  if (address.find('\0') != std::string::npos) return false;
+  const auto percent = address.find('%');
+  if (percent == std::string::npos) return true;
+  const auto text = std::string_view(address);
+  const auto base = text.substr(0, percent);
+  const auto scope = text.substr(percent + 1);
+  if (base.find(':') == std::string_view::npos || scope.empty() ||
+      scope.find('%') != std::string_view::npos)
+    return false;
+  if (std::ranges::all_of(scope, [](char digit) { return digit >= '0' && digit <= '9'; })) {
+    decltype(sockaddr_in6{}.sin6_scope_id) scope_id = 0;
+    const auto* const end = scope.data() + scope.size();
+    const auto parsed = std::from_chars(scope.data(), end, scope_id);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) return false;
+  } else if (::if_nametoindex(std::string(scope).c_str()) == 0) {
+    return false;
+  }
+  address.resize(percent);
+  return true;
+}
+
 bool ParseListen(std::string_view text, std::string& address, std::uint16_t& port) {
   std::string_view port_text;
   if (text.starts_with('[')) {
@@ -473,11 +511,11 @@ ParseResult ParseStartupOptions(const std::vector<std::string>& args) {
       result.error = "unknown or repeated option: " + std::string(flag);
       return result;
     }
-    const bool known_option = flag == "--listen" || flag == "--journal" ||
-                              flag == "--applications" || flag == "--cancel-principal" ||
-                              flag == "--max-jobs" || flag == "--target-limit" ||
-                              flag == "--header-limit" || flag == "--body-limit" ||
-                              flag == "--header-timeout-ms" || flag == "--body-timeout-ms";
+    const bool known_option =
+        flag == "--listen" || flag == "--worker-listen" || flag == "--journal" ||
+        flag == "--applications" || flag == "--cancel-principal" || flag == "--max-jobs" ||
+        flag == "--target-limit" || flag == "--header-limit" || flag == "--body-limit" ||
+        flag == "--header-timeout-ms" || flag == "--body-timeout-ms";
     if (!known_option) {
       result.error = "unknown option: " + std::string(flag);
       return result;
@@ -496,6 +534,13 @@ ParseResult ParseStartupOptions(const std::vector<std::string>& args) {
         result.error = "--listen must be ADDRESS:PORT or [IPv6]:PORT";
         return result;
       }
+    } else if (flag == "--worker-listen") {
+      WorkerListen listen{};
+      if (!ParseListen(value, listen.address, listen.port)) {
+        result.error = "--worker-listen must be ADDRESS:PORT or [IPv6]:PORT";
+        return result;
+      }
+      result.config.worker_listen = std::move(listen);
     } else if (flag == "--journal") {
       if (value.empty()) {
         result.error = "--journal needs a directory";
@@ -623,6 +668,9 @@ struct Phase1Composition::Impl {
   std::unique_ptr<JobOrchestrator> orchestrator;
   std::unique_ptr<http::Backend> backend;
   std::unique_ptr<http::Server> server;
+  std::unique_ptr<http::WorkerBackend> worker_backend;
+  std::unique_ptr<http::Server> worker_server;
+  http::WorkerTestHook worker_hook;
   bool started = false;
 };
 
@@ -641,6 +689,18 @@ bool Phase1Composition::Start(std::string& error) {
     return false;
   }
   try {
+    std::optional<http::Options> worker_options;
+    if (const auto& listen = impl_->config.worker_listen) {
+      worker_options = impl_->config.http;
+      worker_options->listen_address = listen->address;
+      worker_options->listen_port = listen->port;
+      if (!StripWorkerScope(worker_options->listen_address)) {
+        error = "worker listen address is malformed";
+        return false;
+      }
+      if (!http::ServerAccess::ValidateWorkerListener(*worker_options, impl_->config.http, error))
+        return false;
+    }
     impl_->applications.clear();
     if (const auto path = impl_->config.applications_path; path.has_value()) {
       auto loaded = registry::LoadRegistry(path.value());
@@ -713,22 +773,54 @@ bool Phase1Composition::Start(std::string& error) {
     const auto limit = std::numeric_limits<std::size_t>::max();
     if (config.max_jobs > limit - 3) throw std::invalid_argument("runner handle count overflow");
     const auto runner_handles = config.max_jobs + 3;
-    if (config.total_capacity() == 0 || runner_handles > limit - config.total_capacity() ||
-        runner_handles > limit - 16)
-      throw std::invalid_argument("runner ingress inventory overflow");
+    if (config.total_capacity() == 0 || runner_handles >= limit - config.total_capacity() ||
+        runner_handles > limit - 17)
+      throw std::invalid_argument("runner and Worker ingress inventory overflow");
     impl_->other_completion_budget = config.total_capacity();
-    config.completion_capacity = config.total_capacity() + runner_handles;
+    config.completion_capacity = config.total_capacity() + runner_handles + 1;
     config.handoff_capacity = 4;
     config.ack_capacity = std::max<std::size_t>(impl_->config.max_jobs, 4);
-    config.callback_registration_capacity = 16 + runner_handles;
+    config.callback_registration_capacity = 16 + runner_handles + 1;
     config.initial_journal_sequence = replayed.next_sequence;
     config.replayed_jobs = replayed.jobs;
     config.replayed_created_sequences = replayed.created_sequences;
     config.unresolved_jobs = replayed.unresolved;
     config.ports = {impl_->clock.get(), impl_->journal.get(), impl_->runner.get(), &impl_->session,
                     impl_->identity.get()};
+    config.ports.context = impl_.get();
     impl_->orchestrator = std::make_unique<JobOrchestrator>(config);
     impl_->producer->Start(*impl_->orchestrator);
+    std::vector<core::internal::JobLaunchInputs> inputs;
+    inputs.reserve(impl_->applications.size());
+    for (const auto& application : impl_->applications)
+      inputs.emplace_back(core::StableId{application.application_id}, application.version,
+                          core::Digest{application.bundle_sha256});
+    impl_->backend = MakeJobBackend(*impl_->orchestrator, config.max_jobs, replayed.jobs, inputs);
+    impl_->server = std::make_unique<http::Server>(impl_->config.http, *impl_->backend);
+    std::optional<std::string> worker_endpoint;
+    if (worker_options) {
+      impl_->worker_backend = MakeWorkerBackend(*impl_->orchestrator, impl_->worker_hook);
+      impl_->worker_server =
+          std::make_unique<http::Server>(*worker_options, *impl_->worker_backend);
+      http::ServerAccess::InstallWorkerHook(*impl_->worker_server, impl_->worker_hook);
+      const auto bind_rest = [&] {
+        (void)impl_->worker_hook.Visit("before_rest_bind");
+        return impl_->server->Bind(error);
+      };
+      // A fixed endpoint must be reserved before the other listener asks for a free port.
+      // When both requests are fixed or both are automatic, reserve REST first as before.
+      const bool worker_first =
+          impl_->config.http.listen_port == 0 && worker_options->listen_port != 0;
+      const bool bound = worker_first ? impl_->worker_server->Bind(error) && bind_rest()
+                                      : bind_rest() && impl_->worker_server->Bind(error);
+      if (!bound) {
+        Stop();
+        return false;
+      }
+      const auto& address = impl_->worker_server->bound_address();
+      const auto host = address.find(':') == std::string::npos ? address : '[' + address + ']';
+      worker_endpoint = "http://" + host + ':' + std::to_string(impl_->worker_server->port());
+    }
     std::vector<process::LaunchSpecification> specifications;
     for (const auto& application : impl_->applications)
       specifications.emplace_back(application.application_id, application.executable,
@@ -743,17 +835,17 @@ bool Phase1Composition::Start(std::string& error) {
     for (std::size_t index = 0; index != config.max_jobs + 2; ++index)
       waiters.push_back(std::make_shared<RunnerCapacity>(*impl_->orchestrator));
     impl_->runner_failure = std::make_unique<RunnerFailure>(*impl_->orchestrator);
+    (void)impl_->worker_hook.Visit("before_runner_producer");
     impl_->process_producer = std::make_unique<process::RunnerProducer>(
         *impl_->runner, std::move(specifications), std::move(handles), std::move(waiters),
-        *impl_->runner_failure);
-    std::vector<core::internal::JobLaunchInputs> inputs;
-    inputs.reserve(impl_->applications.size());
-    for (const auto& application : impl_->applications)
-      inputs.emplace_back(core::StableId{application.application_id}, application.version,
-                          core::Digest{application.bundle_sha256});
-    impl_->backend = MakeJobBackend(*impl_->orchestrator, config.max_jobs, replayed.jobs, inputs);
-    impl_->server = std::make_unique<http::Server>(impl_->config.http, *impl_->backend);
-    if (!impl_->server->Start(error)) {
+        *impl_->runner_failure, std::move(worker_endpoint));
+    if (impl_->worker_server && !impl_->worker_server->StartListening(error)) {
+      Stop();
+      return false;
+    }
+    const bool rest_started =
+        worker_options ? impl_->server->StartListening(error) : impl_->server->Start(error);
+    if (!rest_started) {
       Stop();
       return false;
     }
@@ -776,6 +868,11 @@ void Phase1Composition::Stop() noexcept {
     impl_->server->Stop();
     impl_->server.reset();
   }
+  if (impl_->worker_server) {
+    impl_->worker_server->Stop();
+    impl_->worker_server.reset();
+  }
+  impl_->worker_backend.reset();
   core::internal::IngressResult marker;
   if (impl_->orchestrator) marker = impl_->orchestrator->SubmitShutdown();
   impl_->CloseProducers();
@@ -894,7 +991,16 @@ std::size_t Phase1Composition::writer_turn_count() const noexcept {
 }
 
 std::uint16_t Phase1Composition::listen_port() const noexcept {
-  return impl_->server ? impl_->server->port() : 0;
+  return impl_->started && impl_->server ? impl_->server->port() : 0;
+}
+
+std::uint16_t Phase1Composition::worker_listen_port() const noexcept {
+  return impl_->worker_server ? impl_->worker_server->port() : 0;
+}
+
+void Phase1Composition::SetWorkerHookForTest(void* context,
+                                             bool (*hook)(void*, std::string_view)) noexcept {
+  impl_->worker_hook = {context, hook};
 }
 
 }  // namespace sitometron::daemon

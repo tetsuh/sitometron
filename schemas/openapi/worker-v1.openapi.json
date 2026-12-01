@@ -1,0 +1,188 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Sitometron Worker HTTP v1",
+    "version": "1",
+    "x-sitometron-status": "normative",
+    "x-sitometron-authority": [
+      "docs/adr/0017-let-a-worker-report-over-loopback-http-and-repeat-until-acknowledged.md"
+    ],
+    "description": "The optional Worker listener serves its own unauthenticated loopback HTTP/1.1 endpoint, not the External REST endpoint. Use SITOMETRON_WORKER_ENDPOINT as the base URL. The ADR is authoritative. The shared HTTP adapter enforces request syntax and early refusals before route, method, media type, size, body receive time, strict JSON, and validation. There are no query parameters. Validate the body before the path identifier. No framing or Content-Length: 0 means no body and malformed_json; a chunked body, even an empty one, requires a JSON media type first. The Worker repeats the identical terminal report until it is acknowledged, it receives a final response (a 4xx other than 408), or a cooperative stop ends repetition. See ADR-0017 §9 for the retry rules, including after 202, 408, any 5xx, or no complete final response. A report that needs a writer turn waits for that turn, including any turns admitted ahead of it. It never waits for capacity, another Job to finish, or acknowledgment authorization. Responses may add fields; clients ignore unfamiliar fields and use status for an unfamiliar error code."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:{port}",
+      "description": "Example authority only. Use the actual bound authority supplied in SITOMETRON_WORKER_ENDPOINT; IPv6 loopback is also supported.",
+      "variables": { "port": { "default": "8081", "description": "Example only; there is no default Worker listener." } }
+    }
+  ],
+  "paths": {
+    "/worker/v1/jobs/{job_id}/running": {
+      "post": {
+        "operationId": "reportWorkerRunning",
+        "summary": "Report that the Worker is running",
+        "parameters": [{ "$ref": "#/components/parameters/JobId" }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RunningReport" } } }
+        },
+        "responses": {
+          "204": { "description": "Accepted, including a repetition while the committed Job is still running. No body." },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "408": { "$ref": "#/components/responses/Timeout" },
+          "409": { "$ref": "#/components/responses/RunningConflict" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "414": { "$ref": "#/components/responses/TargetTooLong" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "431": { "$ref": "#/components/responses/HeadersTooLarge" },
+          "500": { "$ref": "#/components/responses/Internal" },
+          "501": { "$ref": "#/components/responses/NotImplemented" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/worker/v1/jobs/{job_id}/outcome": {
+      "post": {
+        "operationId": "reportWorkerOutcome",
+        "summary": "Report or repeat the Worker's terminal outcome",
+        "description": "Repeat the same outcome, never its opposite. Report completed only after a 204 running response. A recorded report is not necessarily acknowledged. A normal committed report can receive process_exited if exit is confirmed before the answer's snapshot read. The single successfully normalized late report is answered 200, not established as a new binding.",
+        "parameters": [{ "$ref": "#/components/parameters/JobId" }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OutcomeReport" } } }
+        },
+        "responses": {
+          "200": { "$ref": "#/components/responses/Acknowledged" },
+          "202": { "$ref": "#/components/responses/Recorded" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "408": { "$ref": "#/components/responses/Timeout" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "414": { "$ref": "#/components/responses/TargetTooLong" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "431": { "$ref": "#/components/responses/HeadersTooLarge" },
+          "500": { "$ref": "#/components/responses/Internal" },
+          "501": { "$ref": "#/components/responses/NotImplemented" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "JobId": {
+        "name": "job_id",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "maxLength": 36, "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$" }
+      }
+    },
+    "schemas": {
+      "WorkerId": { "type": "string", "maxLength": 36, "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$" },
+      "RunningReport": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["worker_id"],
+        "properties": { "worker_id": { "$ref": "#/components/schemas/WorkerId" } }
+      },
+      "OutcomeReport": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["worker_id", "outcome"],
+        "properties": {
+          "worker_id": { "$ref": "#/components/schemas/WorkerId" },
+          "outcome": { "type": "string", "enum": ["completed", "failed"] }
+        }
+      },
+      "ErrorEnvelope": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": ["domain", "code", "message", "details"],
+            "properties": {
+              "domain": { "type": "string" },
+              "code": { "type": "string" },
+              "message": { "type": "string", "description": "Human-readable text. Never a filesystem path, raw OS or library error, Journal record or secret." },
+              "details": { "type": "object", "maxProperties": 0 }
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "Acknowledged": {
+        "description": "The Worker may exit promptly. A live binding must have been authorized by the writer; a restored terminal binding counts after replay. A successfully recorded late report instead gets one best-effort acknowledgment.",
+        "content": { "application/json": { "schema": { "type": "object", "required": ["acknowledged"], "properties": { "acknowledged": { "type": "boolean", "const": true } } } } }
+      },
+      "Recorded": {
+        "description": "Recorded but not acknowledged. Repeat the identical terminal report.",
+        "content": { "application/json": { "schema": { "type": "object", "required": ["acknowledged"], "properties": { "acknowledged": { "type": "boolean", "const": false } } } } }
+      },
+      "BadRequest": {
+        "description": "request/malformed_request (HTTP syntax or framing), request/malformed_json (missing body, or not exactly one strict UTF-8 JSON text; duplicate keys, raw NUL, a leading BOM, and lone surrogates are rejected), or request/invalid_job_id after a valid body.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
+      },
+      "NotFound": {
+        "description": "request/route_not_found (unknown route or query) or job/job_not_found (Job not resident).",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
+      },
+      "MethodNotAllowed": {
+        "description": "request/method_not_allowed. HEAD has the same status and headers but has no body.",
+        "headers": { "Allow": { "required": true, "schema": { "type": "string", "const": "POST" } } },
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
+      },
+      "Timeout": {
+        "description": "request/request_timeout while receiving the request.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
+      },
+      "RunningConflict": {
+        "description": "worker/worker_mismatch or worker/process_exited. Reducer refusals use the job domain and an ADR-0002 rejection reason such as job/event_not_allowed_in_state.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
+      },
+      "Conflict": {
+        "description": "worker/worker_mismatch, worker/process_exited, worker/running_not_reported, or worker/report_conflict. Reducer refusals use the job domain and an ADR-0002 rejection reason such as job/event_not_allowed_in_state.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
+      },
+      "PayloadTooLarge": {
+        "description": "request/payload_too_large.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
+      },
+      "TargetTooLong": {
+        "description": "request/target_too_long.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
+      },
+      "UnsupportedMediaType": {
+        "description": "request/unsupported_media_type; a framed body requires application/json.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
+      },
+      "ValidationFailed": {
+        "description": "request/validation_failed: unknown or missing fields, wrong types, or values outside the allowed set.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
+      },
+      "HeadersTooLarge": {
+        "description": "request/headers_too_large.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
+      },
+      "Internal": {
+        "description": "service/internal. For the outcome operation only, this error can follow a recorded report if the post-commit read failed.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
+      },
+      "NotImplemented": {
+        "description": "request/not_implemented for an unsupported transfer coding.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
+      },
+      "Unavailable": {
+        "description": "worker/launch_not_observed, service/service_failed, service/not_ready, or service/busy. Retry the same report; no particular next answer is promised. service_failed does not say whether the report was recorded.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
+      }
+    }
+  }
+}

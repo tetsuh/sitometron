@@ -84,6 +84,7 @@ struct Parked {
 struct ProducerState {
   PortState& port;
   std::vector<LaunchSpecification> specifications;
+  const std::optional<std::string> worker_endpoint;
   std::vector<std::unique_ptr<IngressHandle>> handles;
   std::vector<std::shared_ptr<CapacityWaiter>> waiters;
   FailureLatch& failure;
@@ -96,9 +97,11 @@ struct ProducerState {
 
   ProducerState(PortState& table, std::vector<LaunchSpecification> entries,
                 std::vector<std::unique_ptr<IngressHandle>> endpoints,
-                std::vector<std::shared_ptr<CapacityWaiter>> levels, FailureLatch& latch)
+                std::vector<std::shared_ptr<CapacityWaiter>> levels, FailureLatch& latch,
+                std::optional<std::string> endpoint)
       : port(table),
         specifications(std::move(entries)),
+        worker_endpoint(std::move(endpoint)),
         handles(std::move(endpoints)),
         waiters(std::move(levels)),
         failure(latch),
@@ -393,7 +396,7 @@ struct ProducerState {
       if (port.hooks != nullptr && port.hooks->fail_before_spawn)
         std::cerr << "injected operating-system creation failure\n";
       else if (specification != nullptr)
-        process = Process::Spawn(*specification, request);
+        process = Process::Spawn(*specification, request, worker_endpoint);
       else
         std::cerr << "runner has no specification for committed application\n";
     } catch (const std::exception& error) {
@@ -487,10 +490,10 @@ namespace sitometron::process {
 RunnerProducer::RunnerProducer(RunnerPort& port, std::vector<LaunchSpecification> specifications,
                                std::vector<std::unique_ptr<IngressHandle>> handles,
                                std::vector<std::shared_ptr<CapacityWaiter>> waiters,
-                               FailureLatch& failure)
+                               FailureLatch& failure, std::optional<std::string> worker_endpoint)
     : state_(std::make_unique<internal::ProducerState>(*port.state_, std::move(specifications),
                                                        std::move(handles), std::move(waiters),
-                                                       failure)) {
+                                                       failure, std::move(worker_endpoint))) {
   internal::CheckChildWaitPolicy();
   state_->Start();
 }

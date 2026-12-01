@@ -188,6 +188,7 @@ if(SITOMETRON_ENABLE_HTTP)
   add_library(sitometron::http ALIAS sitometron_http)
   target_include_directories(
     sitometron_http
+    PRIVATE src/http
     PUBLIC
       $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
       $<INSTALL_INTERFACE:include>)
@@ -247,8 +248,9 @@ sitometron_enable_sanitizers(sitometron_journal)
 add_executable(sitometrond apps/sitometrond/main.cpp)
 target_include_directories(sitometrond PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(SITOMETRON_ENABLE_HTTP)
-  add_library(sitometrond_composition STATIC apps/sitometrond/composition.cpp)
-  target_include_directories(sitometrond_composition PRIVATE src/core src/process)
+  add_library(sitometrond_composition STATIC
+    apps/sitometrond/composition.cpp apps/sitometrond/worker_backend.cpp)
+  target_include_directories(sitometrond_composition PRIVATE src/core src/http src/process)
   target_link_libraries(
     sitometrond_composition
     PRIVATE
@@ -258,6 +260,11 @@ if(SITOMETRON_ENABLE_HTTP)
       sitometron::registry
       sitometron::identity
       sitometron::process)
+  if(WIN32)
+    # Native Worker startup interface-name lookup; not an HTTP or core dependency.
+    target_link_libraries(sitometrond_composition PRIVATE Iphlpapi)
+    target_compile_definitions(sitometrond_composition PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+  endif()
   sitometron_enable_project_warnings(sitometrond_composition)
   sitometron_enable_sanitizers(sitometrond_composition)
 endif()
@@ -678,8 +685,12 @@ if(SITOMETRON_BUILD_TESTS)
     add_executable(sitometron_process_test_child tests/support/process_test_child.cpp)
     # Only this whole executable is single-threaded, including its descendant mode.
     target_compile_definitions(sitometron_process_test_child PRIVATE BOOST_ASIO_DISABLE_THREADS)
+    if(WIN32)
+      # Asio's IOCP timer service needs a helper thread; select handles timers inline.
+      target_compile_definitions(sitometron_process_test_child PRIVATE BOOST_ASIO_DISABLE_IOCP)
+    endif()
     target_link_libraries(sitometron_process_test_child PRIVATE
-      sitometron_process_test_platform Boost::asio nlohmann_json::nlohmann_json)
+      sitometron_process_test_platform Boost::asio Boost::beast nlohmann_json::nlohmann_json)
     sitometron_enable_project_warnings(sitometron_process_test_child)
     sitometron_enable_sanitizers(sitometron_process_test_child)
 
@@ -847,6 +858,44 @@ if(SITOMETRON_BUILD_TESTS)
       NAME rest_v1_sitometrond_entrypoint
       COMMAND sitometron_http_tests rest_v1_sitometrond_entrypoint $<TARGET_FILE:sitometrond>)
     set_tests_properties(rest_v1_sitometrond_entrypoint PROPERTIES TIMEOUT 300)
+
+    add_executable(sitometron_worker_v1_tests tests/unit/worker_http_v1_test.cpp)
+    target_include_directories(sitometron_worker_v1_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
+    target_compile_definitions(sitometron_worker_v1_tests PRIVATE
+      SITOMETRON_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+      SITOMETRON_PROCESS_TEST_CHILD="$<TARGET_FILE:sitometron_process_test_child>"
+      SITOMETRON_DAEMON_EXECUTABLE="$<TARGET_FILE:sitometrond>")
+    add_dependencies(sitometron_worker_v1_tests sitometron_process_test_child sitometrond)
+    target_link_libraries(sitometron_worker_v1_tests PRIVATE
+      sitometrond_composition sitometron::http sitometron::journal sitometron::core
+      sitometron_core_fake_support sitometron_process_test_platform
+      sitometron_process_test_control Boost::asio Boost::beast Boost::hash2
+      nlohmann_json::nlohmann_json)
+    sitometron_enable_project_warnings(sitometron_worker_v1_tests)
+    sitometron_enable_sanitizers(sitometron_worker_v1_tests)
+    if(MSVC)
+      target_compile_options(sitometron_worker_v1_tests PRIVATE /bigobj)
+    endif()
+    foreach(_worker_v1_check IN ITEMS
+        worker_v1_listener_loopback_only
+        worker_v1_endpoint_in_environment
+        worker_v1_running_after_launch_observed
+        worker_v1_outcome_recorded_then_acknowledged
+        worker_v1_repetition_answered_from_binding
+        worker_v1_conflicting_report_refused
+        worker_v1_identity_mismatch_refused
+        worker_v1_report_after_exit_refused
+        worker_v1_job_not_resident
+        worker_v1_not_ready_and_busy
+        worker_v1_listener_has_its_own_thread
+        worker_v1_request_rules
+        worker_v1_error_envelope_and_codes
+        worker_v1_openapi_contract
+        rest_v1_worker_job_succeeds)
+      add_test(NAME ${_worker_v1_check} COMMAND sitometron_worker_v1_tests ${_worker_v1_check})
+      set_tests_properties(${_worker_v1_check} PROPERTIES TIMEOUT 300)
+    endforeach()
   endif()
 
   add_test(

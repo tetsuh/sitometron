@@ -16,7 +16,8 @@ class Process final {
   Process& operator=(Process&&) noexcept;
   Process(const Process&) = delete;
   Process& operator=(const Process&) = delete;
-  static Process Spawn(const LaunchSpecification&, const core::ApplicationLaunchRequest&);
+  static Process Spawn(const LaunchSpecification&, const core::ApplicationLaunchRequest&,
+                       const std::optional<std::string>& worker_endpoint);
   explicit operator bool() const noexcept;
   void Signal(bool forced) const noexcept;
   bool Wait() const noexcept;

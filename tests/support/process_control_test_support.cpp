@@ -13,6 +13,7 @@
 
 #include <cerrno>
 #endif
+#include <array>
 #include <exception>
 #include <random>
 #include <thread>
@@ -121,6 +122,25 @@ struct Control::Impl {
     return true;
 #endif
   }
+  static void WaitForClose(Peer& peer) {
+#ifdef _WIN32
+    std::array<char, 256> buffer{};
+    for (;;) {
+      boost::system::error_code error;
+      (void)peer.read_some(boost::asio::buffer(buffer), error);
+      if (error == boost::asio::error::eof) return;
+      Require(!error, "test Worker control connection failed before exit");
+    }
+#else
+    std::array<char, 256> buffer{};
+    for (;;) {
+      const auto count = ::recv(peer.descriptor, buffer.data(), buffer.size(), 0);
+      if (count == 0) return;
+      if (count == -1 && errno == EINTR) continue;
+      Require(count > 0, "test Worker control connection failed before exit");
+    }
+#endif
+  }
 };
 Control::Control() : impl_(std::make_unique<Impl>()) {}
 Control::~Control() = default;
@@ -181,6 +201,13 @@ void Control::TermObserved(std::size_t index) {
   char observed = 0;
   Impl::Read(*impl_->peers.at(index), &observed, 1);
   Require(observed == 'T', "Linux cooperative stop did not reach initialized child");
+}
+void Control::WorkerFinished(std::size_t index) {
+  impl_->CheckThread();
+  char finished = 0;
+  Impl::Read(*impl_->peers.at(index), &finished, 1);
+  Require(finished == 'A', "test Worker did not report acknowledgment before exit");
+  Impl::WaitForClose(*impl_->peers.at(index));
 }
 void Control::ExitAll() noexcept {
   impl_->CheckThread();
