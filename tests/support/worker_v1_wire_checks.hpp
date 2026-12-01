@@ -86,8 +86,10 @@ Response DisconnectedReceiveTimeout(Fixture& fixture, bool body) {
     Require(fixture.worker_hooks.Wait(point),
             "disconnected forced-expiry control did not reach the receive seam");
     fixture.worker_hooks.Release(point);
-    boost::system::error_code ignored;
-    (void)socket.shutdown(Tcp::socket::shutdown_send, ignored);
+    boost::system::error_code shutdown_error;
+    socket.shutdown(Tcp::socket::shutdown_send, shutdown_error);
+    Require(!shutdown_error,
+            "short request send-side shutdown failed: " + shutdown_error.message());
     const auto response = Decode(ReadClose(socket));
     fixture.worker_hooks.Disarm(point);
     return response;
@@ -307,6 +309,65 @@ void RawResponseFramingNegativeControls() {
                 "raw HEAD representation length negative control");
   ExpectFailure([&] { (void)Decode(head + ack, true); },
                 "raw HEAD body-after-headers negative control");
+  const auto raw_405 = [&](bool is_head, std::string_view allow = {}, std::string_view extra = {},
+                           std::string_view content_type = "Content-Type: application/json\r\n") {
+    std::string bytes = "HTTP/1.1 405 Method Not Allowed\r\n";
+    bytes += allow;
+    bytes += content_type;
+    bytes += extra;
+    bytes += "Content-Length: " + std::to_string(ack.size()) + "\r\n\r\n";
+    if (!is_head) bytes += ack;
+    return bytes;
+  };
+  const auto raw_non_head = Decode(raw_405(false, "Allow: POST\r\n"));
+  const auto raw_head = Decode(raw_405(true, "Allow: POST\r\n"), true);
+  HeadMatches(raw_head, raw_non_head);
+  ExpectFailure(
+      [&] {
+        HeadMatches(Decode(raw_405(true, "Allow: POST\r\nAllow: GET\r\n"), true), raw_non_head);
+      },
+      "raw repeated mismatched Allow on HEAD negative control");
+  ExpectFailure(
+      [&] { HeadMatches(raw_head, Decode(raw_405(false, "Allow: POST\r\nAllow: GET\r\n"))); },
+      "raw repeated mismatched Allow on non-HEAD negative control");
+  ExpectFailure(
+      [&] {
+        HeadMatches(
+            Decode(raw_405(true, "Allow: POST\r\n", "X-Extra: one\r\nX-Extra: two\r\n"), true),
+            raw_non_head);
+      },
+      "raw extra repeated header on HEAD negative control");
+  ExpectFailure(
+      [&] {
+        HeadMatches(raw_head,
+                    Decode(raw_405(false, "Allow: POST\r\n", "X-Extra: one\r\nX-Extra: two\r\n")));
+      },
+      "raw extra repeated header on non-HEAD negative control");
+  ExpectFailure([&] { HeadMatches(Decode(raw_405(true, "Allow: GET\r\n"), true), raw_non_head); },
+                "raw wrong Allow on HEAD negative control");
+  ExpectFailure([&] { HeadMatches(Decode(raw_405(true), true), raw_non_head); },
+                "raw missing Allow on HEAD negative control");
+  ExpectFailure([&] { HeadMatches(raw_head, Decode(raw_405(false, "Allow: GET\r\n"))); },
+                "raw wrong Allow on non-HEAD negative control");
+  ExpectFailure([&] { HeadMatches(raw_head, Decode(raw_405(false))); },
+                "raw missing Allow on non-HEAD negative control");
+  ExpectFailure(
+      [&] {
+        HeadMatches(
+            Decode(raw_405(true, "Allow: POST\r\n", {},
+                           "Content-Type: application/json\r\nContent-Type: text/plain\r\n"),
+                   true),
+            raw_non_head);
+      },
+      "raw repeated mismatched Content-Type on HEAD negative control");
+  ExpectFailure(
+      [&] {
+        HeadMatches(
+            raw_head,
+            Decode(raw_405(false, "Allow: POST\r\n", {},
+                           "Content-Type: application/json\r\nContent-Type: text/plain\r\n")));
+      },
+      "raw repeated mismatched Content-Type on non-HEAD negative control");
   ExpectFailure([&] { (void)Decode("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"); },
                 "raw 204 Content-Length negative control");
   ExpectFailure(
@@ -402,9 +463,12 @@ void RequestVectors(Fixture& fixture) {
     const auto disconnected = DisconnectedReceiveTimeout(fixture, body);
     Require(disconnected.status != 408,
             "disconnected forced-expiry control unexpectedly produced HTTP 408");
-    ExpectFailure([&] { Error(disconnected, 408, "request", "request_timeout"); },
-                  body ? "body forced-expiry disconnected negative control"
-                       : "header forced-expiry disconnected negative control");
+    if (body) {
+      Error(disconnected, 400, "request", "malformed_request");
+      NoLeak(disconnected);
+    } else {
+      Require(disconnected.status == 0, "header-stage EOF unexpectedly produced a Worker response");
+    }
   }
   Require(fixture.Counts() == counts, "a request refusal entered ingress or wrote the Journal");
   for (int i = 0; i < 2; ++i) Running(HeldValidRequest(fixture));

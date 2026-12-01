@@ -74,7 +74,21 @@ struct Response {
   std::map<std::string, std::string, std::less<>> headers;
   std::string body;
   bool is_head = false;
+  std::vector<std::pair<std::string, std::string>> header_fields;
 };
+
+std::size_t HeaderCount(const Response& response, std::string_view name) {
+  if (!response.header_fields.empty())
+    return static_cast<std::size_t>(std::ranges::count_if(
+        response.header_fields, [name](const auto& field) { return field.first == name; }));
+  return response.headers.contains(std::string(name)) ? 1U : 0U;
+}
+
+std::string HeaderValue(const Response& response, std::string_view name) {
+  const auto it = response.headers.find(std::string(name));
+  Require(it != response.headers.end(), "missing response header: " + std::string(name));
+  return it->second;
+}
 
 struct ResponseFraming {
   bool framed = false;
@@ -84,10 +98,13 @@ struct ResponseFraming {
 };
 
 ResponseFraming ValidateResponseFraming(const Response& response) {
+  for (const auto singleton : {"content-type", "content-length", "allow", "location"})
+    Require(HeaderCount(response, singleton) <= 1,
+            "response repeated singleton header: " + std::string(singleton));
   const auto content_length = response.headers.find("content-length");
   const auto transfer_encoding = response.headers.find("transfer-encoding");
-  const bool has_length = content_length != response.headers.end();
-  const bool has_transfer = transfer_encoding != response.headers.end();
+  const bool has_length = HeaderCount(response, "content-length") != 0;
+  const bool has_transfer = HeaderCount(response, "transfer-encoding") != 0;
   if (response.status == 204) {
     Require(!has_length && !has_transfer && response.body.empty(),
             "204 response has forbidden framing or a body");
@@ -135,7 +152,9 @@ Response Decode(std::string_view bytes, bool is_head = false) {
     std::ranges::transform(key, key.begin(), [](char c) {
       return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
     });
-    response.headers.emplace(std::move(key), std::string(field.value()));
+    auto value = std::string(field.value());
+    response.header_fields.emplace_back(key, value);
+    response.headers.emplace(std::move(key), std::move(value));
   }
   response.body = message.body();
   (void)ValidateResponseFraming(response);
@@ -214,7 +233,11 @@ void Error(const Response& response, int expected, std::string_view domain_text,
       std::pair{Json(std::string(domain_text)), Json(std::string(code_text))};
   const auto value = worker::ParseStrictJson(response.body);
   const auto& error = value.at("error");
-  Require(response.headers.at("content-type") == "application/json" && value.size() == 1 &&
+  if (expected == 405)
+    Require(HeaderCount(response, "allow") == 1 && HeaderValue(response, "allow") == "POST",
+            "Worker 405 response must contain exactly one Allow: POST header");
+  Require(HeaderCount(response, "content-type") == 1 &&
+              HeaderValue(response, "content-type") == "application/json" && value.size() == 1 &&
               error.size() == 4 && error.at("domain") == domain && error.at("code") == code &&
               error.at("message").is_string() && error.at("details") == Json::object(),
           "wrong envelope for " + std::string(code_text) + ": " + response.body);
@@ -242,13 +265,15 @@ void HeadMatches(const Response& head, const Response& non_head) {
   Require(head_framing.framed && !head_framing.chunked && head_framing.content_length.has_value() &&
               head_framing.content_length == non_head_framing.content_length,
           "HEAD Content-Length does not match the validated non-HEAD representation");
-  Require(head.headers == non_head.headers,
+  Require(HeaderCount(head, "content-type") == 1 && HeaderCount(non_head, "content-type") == 1 &&
+              HeaderValue(head, "content-type") == "application/json" &&
+              HeaderValue(non_head, "content-type") == "application/json",
+          "HEAD and non-HEAD responses must contain exactly one JSON Content-Type header");
+  Require(HeaderCount(head, "allow") == 1 && HeaderCount(non_head, "allow") == 1 &&
+              HeaderValue(head, "allow") == "POST" && HeaderValue(non_head, "allow") == "POST",
+          "HEAD and non-HEAD responses must both contain exactly one Allow: POST header");
+  Require(head.header_fields == non_head.header_fields && head.headers == non_head.headers,
           "HEAD headers do not match the non-HEAD representation");
-  const auto head_allow = head.headers.find("allow");
-  const auto non_head_allow = non_head.headers.find("allow");
-  Require(head_allow != head.headers.end() && non_head_allow != non_head.headers.end() &&
-              head_allow->second == "POST" && non_head_allow->second == "POST",
-          "HEAD and non-HEAD responses must both allow POST");
   Require(head.body.empty(), "HEAD response carried a body");
 }
 
@@ -271,6 +296,16 @@ class Hooks final {
     auto& slot = slots_.at(std::string(point));
     changed_.wait(lock, [&] { return slot.entered || finished_; });
     return slot.entered;
+  }
+  bool WaitForVisits(std::string_view point, std::size_t count) {
+    std::unique_lock lock(mutex_);
+    auto& slot = slots_.at(std::string(point));
+    changed_.wait(lock, [&] { return slot.visits >= count || finished_; });
+    return slot.visits >= count;
+  }
+  std::size_t Visits(std::string_view point) const {
+    std::lock_guard lock(mutex_);
+    return slots_.at(std::string(point)).visits;
   }
   void Release(std::string_view point) {
     std::lock_guard lock(mutex_);
@@ -311,6 +346,7 @@ class Hooks final {
     bool release;
     bool result;
     bool repeat;
+    std::size_t visits = 0;
     std::size_t visitors = 0;
   };
   bool OnPoint(std::string_view point) {
@@ -319,6 +355,8 @@ class Hooks final {
     const auto it = slots_.find(point);
     if (it == slots_.end()) return true;
     auto& slot = it->second;
+    ++slot.visits;
+    changed_.notify_all();
     ++slot.visitors;
     bool result = true;
     if (slot.entered) {

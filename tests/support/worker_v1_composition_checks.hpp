@@ -347,7 +347,7 @@ void ListenerLoopbackOnly() {
   ObserveStartup(composition, hook);
   Pending started(hook, [&] {
     Started(composition);
-    return Response{200, "HTTP/1.1", {}, {}};
+    return Response{200, "HTTP/1.1", {}, {}, false, {}};
   });
   Require(hook.Wait("before_runner_producer"),
           "startup did not reach producer construction barrier");
@@ -381,7 +381,7 @@ void ListenerLoopbackOnly() {
     free_port.close();
     Pending bound(startup, [&] {
       Started(fixed_rest);
-      return Response{200, "HTTP/1.1", {}, {}};
+      return Response{200, "HTTP/1.1", {}, {}, false, {}};
     });
     Require(startup.Wait("before_runner_producer"),
             "fixed REST startup missed the producer barrier");
@@ -418,7 +418,7 @@ void ListenerLoopbackOnly() {
     free_port.close();
     Pending bound(startup, [&] {
       Started(fixed_worker);
-      return Response{200, "HTTP/1.1", {}, {}};
+      return Response{200, "HTTP/1.1", {}, {}, false, {}};
     });
     Require(startup.Wait("before_rest_bind"), "startup missed the REST bind barrier");
     // Observe the order without waiting for a random port-0 collision.
@@ -544,6 +544,50 @@ void RealEntrypointWorkerJobSucceeds() {
 #endif
 }
 
+void SupervisorHeldWorker202() {
+  proc::Control control;
+  ChildFixture fixture("worker-completed", control.port());
+  const auto options = fixture.Options("127.0.0.1:0");
+  daemon::Phase1Composition composition(options);
+  Hooks hooks;
+  hooks.Arm("after_initial_snapshot", true, true);
+  ObserveStartup(composition, hooks);
+  Started(composition);
+  Require(composition.ArmSupervisorBarrierForTest("after_decision", "terminal_outcome_committed"),
+          "could not arm the production terminal-outcome supervisor barrier");
+  const auto id = CreateChild(composition);
+  const auto child = control.Ready();
+  Require(hooks.Wait("after_initial_snapshot"),
+          "production Worker running report did not reach its snapshot hook");
+  hooks.Release("after_initial_snapshot");
+  Require(composition.WaitForSupervisorBarrierForTest(),
+          "production supervisor did not stop before terminal outcome commit");
+  Require(hooks.WaitForVisits("after_initial_snapshot", 3),
+          "identical terminal Worker report was not retried while 202 was pending");
+  Require(composition.ReleaseSupervisorBarrierForTest(),
+          "production terminal-outcome supervisor barrier did not release");
+  control.WorkerFinished(child);
+  Require(composition.WaitForRunnerExitForTest() && composition.WaitForSupervisorIdleForTest(),
+          "production Worker did not finish after the 200 acknowledgment");
+  const auto view = composition.SnapshotJobsForTest({id});
+  Require(view.size() == 1 && view.front().state == core::JobState::kSucceeded &&
+              !view.front().pending_worker_event_ack,
+          "supervisor-held Worker retry did not finish at the acknowledged succeeded state");
+  composition.Stop();
+  std::size_t worker_records = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(options.journal_path)) {
+    if (entry.path().extension() != ".ndjson") continue;
+    std::ifstream input(entry.path(), std::ios::binary);
+    std::string line;
+    while (std::getline(input, line)) {
+      const auto record = Json::parse(line);
+      if (record.value("job_id", "") == id && record.value("event_type", "") == "worker_completed")
+        ++worker_records;
+    }
+  }
+  Require(worker_records == 1, "supervisor-held Worker retry appended a second Worker record");
+}
+
 void WorkerJobSucceeds() {
   proc::Environment inherited("SITOMETRON_WORKER_ENDPOINT", std::nullopt);
   for (const std::string mode : {"worker-completed", "worker-failed"}) {
@@ -574,6 +618,7 @@ void WorkerJobSucceeds() {
                 replayed.jobs[0].cleanup_status == core::CleanupStatus::kCompleted,
             "Worker Job exit or cleanup was not recorded durably");
   }
+  SupervisorHeldWorker202();
   RealEntrypointWorkerJobSucceeds();
 }
 
