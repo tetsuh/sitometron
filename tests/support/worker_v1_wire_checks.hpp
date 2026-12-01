@@ -256,6 +256,50 @@ void ResponseJsonNegativeControls() {
                 "daemon response duplicate acknowledgment key negative control");
 }
 
+void RawResponseFramingNegativeControls() {
+  const std::string body =
+      R"({"error":{"domain":"request","code":"malformed_request","message":"x","details":{}}})";
+  const auto length = std::to_string(body.size());
+  ExpectFailure(
+      [&] {
+        (void)Decode("HTTP/1.1 400 Bad Request\r\nContent-Length: " + length +
+                     "\r\nContent-Length: " + std::to_string(body.size() + 1) + "\r\n\r\n" + body);
+      },
+      "raw conflicting Content-Length negative control");
+  ExpectFailure(
+      [&] {
+        (void)Decode("HTTP/1.1 400 Bad Request\r\nContent-Length: " + length +
+                     "\r\nTransfer-Encoding: chunked\r\n\r\n" + body);
+      },
+      "raw Content-Length and Transfer-Encoding negative control");
+  ExpectFailure(
+      [&] {
+        (void)Decode("HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\nZ\r\n" + body +
+                     "\r\n0\r\n\r\n");
+      },
+      "raw malformed chunk negative control");
+
+  const std::string ack = R"({"acknowledged":true})";
+  const auto get =
+      "HTTP/1.1 405 Method Not Allowed\r\nAllow: POST\r\nContent-Type: "
+      "application/json\r\nContent-Length: " +
+      std::to_string(ack.size()) + "\r\n\r\n" + ack;
+  const auto validated_get = Decode(get);
+  const auto head =
+      "HTTP/1.1 405 Method Not Allowed\r\nAllow: POST\r\nContent-Type: "
+      "application/json\r\nContent-Length: " +
+      std::to_string(ack.size() + 1) + "\r\n\r\n";
+  ExpectFailure([&] { HeadMatches(Decode(head, true), validated_get); },
+                "raw HEAD representation length negative control");
+  ExpectFailure([&] { (void)Decode("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"); },
+                "raw 204 Content-Length negative control");
+  ExpectFailure(
+      [&] {
+        (void)Decode("HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+      },
+      "raw 204 Transfer-Encoding negative control");
+}
+
 void ResponseFramingNegativeControls() {
   const auto body = R"({"acknowledged":true})";
   auto overstated = MakeAckFramingControl(body);
@@ -363,6 +407,7 @@ void RequestRules() {
     Error(WithContinue(target, req, false), status, "request", code);
   ResponseJsonNegativeControls();
   ResponseFramingNegativeControls();
+  RawResponseFramingNegativeControls();
   RequestVectors(fixture);
   EmptyWorkerJobIds(fixture);
   ReadCompletedThenExpiry();
@@ -530,10 +575,10 @@ bool WorkerSchemaAccepts(const Json& root, const Json& schema, const Json& insta
                          unsigned depth = 0) {
   Require(depth < 16, "Worker schema local reference cycle or excessive depth");
   if (schema.is_boolean()) return schema.get<bool>();
-  constexpr std::string_view keywords[]{
-      "$ref",          "type",       "pattern",    "const",
-      "enum",          "required",   "properties", "additionalProperties",
-      "maxProperties", "description"};
+  constexpr std::string_view keywords[]{"$ref",          "type",       "maxLength",
+                                        "pattern",       "const",      "enum",
+                                        "required",      "properties", "additionalProperties",
+                                        "maxProperties", "description"};
   for (const auto& key : ObjectKeys(schema)) {
     Require(std::ranges::find(keywords, key) != std::ranges::end(keywords),
             "unsupported Worker schema keyword: " + key);
@@ -559,6 +604,9 @@ bool WorkerSchemaAccepts(const Json& root, const Json& schema, const Json& insta
     Require(choices.is_array() && !choices.empty(), "Worker schema enum must not be empty");
     if (std::ranges::find(choices, instance) == choices.end()) return false;
   }
+  if (schema.contains("maxLength") && instance.is_string() &&
+      instance.get_ref<const std::string&>().size() > schema.at("maxLength").get<std::size_t>())
+    return false;
   if (schema.contains("pattern") && instance.is_string() &&
       !std::regex_search(instance.get_ref<const std::string&>(),
                          std::regex(schema.at("pattern").get<std::string>())))
@@ -834,9 +882,11 @@ Json ExpectedWorkerOpenApi() {
 
   Json worker_id = Json::object();
   worker_id["type"] = "string";
+  worker_id["maxLength"] = 36;
   worker_id["pattern"] = "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
   Json job_id = Json::object();
   job_id["type"] = "string";
+  job_id["maxLength"] = 36;
   job_id["pattern"] = "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
   Json worker_id_ref = Json::object();
   worker_id_ref["$ref"] = "#/components/schemas/WorkerId";
@@ -1114,9 +1164,11 @@ void OpenApiContract() {
       {"503", "service/busy"}};
   const Json job_language{
       {"type", "string"},
+      {"maxLength", 36},
       {"pattern", "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}};
   const Json worker_language{
       {"type", "string"},
+      {"maxLength", 36},
       {"pattern", "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}};
   const Json running_language{{"type", "object"},
                               {"additionalProperties", false},
@@ -1165,11 +1217,12 @@ void OpenApiContract() {
     }
     const auto path_ref = WorkerPathParameter(doc, item, operation);
     CheckRequestLanguage(doc, WorkerLayers(doc, path_ref), job_language, "job_id");
-    CheckWorkerInstances(doc, path_ref,
-                         {{retired::Job(1).value, retired::Job(2).value},
-                          {retired::Worker(1).value, "01890F3E-7b00-7abc-8abc-000000000001",
-                           "01890f3e-7b00-7abc-7abc-000000000001", 7}},
-                         "job_id");
+    CheckWorkerInstances(
+        doc, path_ref,
+        {{retired::Job(1).value, retired::Job(2).value},
+         {retired::Worker(1).value, retired::Job(1).value + "\n",
+          "01890F3E-7b00-7abc-8abc-000000000001", "01890f3e-7b00-7abc-7abc-000000000001", 7}},
+        "job_id");
     const auto request = Deref(doc, operation.at("requestBody"));
     auto request_reference_mutation = request.at("content").at("application/json").at("schema");
     request_reference_mutation["unexpected"] = true;
@@ -1194,8 +1247,9 @@ void OpenApiContract() {
     WorkerSchemaVectors bodies{{body, Json::parse(Body(outcome, 2))},
                                {Json::array(), Json::object(), extra}};
     for (const Json& invalid_worker :
-         {Json(retired::Job(1).value), Json("550E8400-e29b-41d4-a716-000000000001"),
-          Json("550e8400-e29b-41d4-7716-000000000001"), Json(4)}) {
+         {Json(retired::Job(1).value), Json(retired::Worker(1).value + "\n"),
+          Json("550E8400-e29b-41d4-a716-000000000001"),
+          Json("550e8400-e29b-71d4-a716-000000000001"), Json(4)}) {
       auto bad_worker = body;
       bad_worker["worker_id"] = invalid_worker;
       bodies.invalid.push_back(std::move(bad_worker));

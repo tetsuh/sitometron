@@ -6,6 +6,7 @@ worker::Reply ClientReply(Response response) {
 }
 
 std::string ReplyBytes(unsigned status, std::string_view body) {
+  if (status == 204) return "HTTP/1.1 204 Test\r\nConnection: close\r\n\r\n";
   return "HTTP/1.1 " + std::to_string(status) + " Test\r\nContent-Type: application/json\r\n" +
          "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" +
          std::string(body);

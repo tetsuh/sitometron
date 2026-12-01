@@ -83,45 +83,6 @@ struct ResponseFraming {
   bool is_head = false;
 };
 
-std::string DecodeChunked(std::string_view encoded) {
-  std::string decoded;
-  std::size_t offset = 0;
-  for (;;) {
-    const auto line_end = encoded.find("\r\n", offset);
-    Require(line_end != std::string_view::npos, "chunked response lacks a size line terminator");
-    const auto semicolon = encoded.find(';', offset);
-    const auto size_end =
-        semicolon != std::string_view::npos && semicolon < line_end ? semicolon : line_end;
-    const auto size_text = encoded.substr(offset, size_end - offset);
-    Require(!size_text.empty(), "chunked response has an empty chunk size");
-    std::size_t size = 0;
-    const auto parsed =
-        std::from_chars(size_text.data(), size_text.data() + size_text.size(), size, 16);
-    Require(parsed.ec == std::errc{} && parsed.ptr == size_text.data() + size_text.size(),
-            "chunked response has an invalid chunk size");
-    offset = line_end + 2;
-    if (size == 0) {
-      for (;;) {
-        const auto trailer_end = encoded.find("\r\n", offset);
-        Require(trailer_end != std::string_view::npos,
-                "chunked response lacks its trailer terminator");
-        const bool empty_trailer = trailer_end == offset;
-        offset = trailer_end + 2;
-        if (empty_trailer) {
-          Require(offset == encoded.size(), "chunked response has trailing bytes");
-          return decoded;
-        }
-      }
-    }
-    Require(size <= encoded.size() - offset && encoded.size() - offset - size >= 2,
-            "chunked response body is incomplete");
-    decoded.append(encoded.substr(offset, size));
-    offset += size;
-    Require(encoded.substr(offset, 2) == "\r\n", "chunked response chunk lacks terminator");
-    offset += 2;
-  }
-}
-
 ResponseFraming ValidateResponseFraming(const Response& response) {
   const auto content_length = response.headers.find("content-length");
   const auto transfer_encoding = response.headers.find("transfer-encoding");
@@ -172,11 +133,27 @@ Response Decode(std::string_view bytes, bool is_head = false) {
     const auto begin = line.find_first_not_of(" \t", colon + 1);
     response.headers.emplace(std::move(key), begin == std::string::npos ? "" : line.substr(begin));
   }
-  const auto raw_body = bytes.substr(split + 4);
-  if (response.headers.contains("transfer-encoding"))
-    response.body = DecodeChunked(raw_body);
-  else
-    response.body = raw_body;
+  worker::http::response_parser<worker::http::string_body> parser;
+  parser.eager(true);
+  parser.skip(is_head);
+  parser.body_limit(boost::none);
+  boost::system::error_code error;
+  const auto consumed = parser.put(worker::asio::buffer(bytes.data(), bytes.size()), error);
+  Require(!error, "invalid Worker response framing: " + error.message());
+  Require(parser.is_done(), "Worker response is not complete");
+  Require(consumed == bytes.size(), "bytes followed the complete Worker response");
+  const auto message = parser.release();
+  response.version = "HTTP/" + std::to_string(message.version() / 10) + "." +
+                     std::to_string(message.version() % 10);
+  response.status = message.result_int();
+  for (const auto& field : message) {
+    auto key = std::string(field.name_string());
+    std::ranges::transform(key, key.begin(), [](char c) {
+      return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
+    });
+    response.headers.emplace(std::move(key), std::string(field.value()));
+  }
+  response.body = message.body();
   (void)ValidateResponseFraming(response);
   return response;
 }
