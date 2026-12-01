@@ -145,7 +145,7 @@ Response Decode(std::string_view bytes, bool is_head = false) {
   const auto message = parser.release();
   response.version = "HTTP/" + std::to_string(message.version() / 10) + "." +
                      std::to_string(message.version() % 10);
-  response.status = message.result_int();
+  response.status = static_cast<int>(message.result_int());
   for (const auto& field : message) {
     auto key = std::string(field.name_string());
     std::ranges::transform(key, key.begin(), [](char c) {
